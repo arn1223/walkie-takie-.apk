@@ -28,7 +28,7 @@ android.enable_androidx = True
 orientation = portrait
 
 # (list) Permissions
-android.permissions = RECORD_AUDIO,INTERNET,ACCESS_NETWORK_STATE,CHANGE_WIFI_MULTICAST_STATE,ACCESS_WIFI_STATE,ACCESS_COARSE_LOCATION
+android.permissions = RECORD_AUDIO,INTERNET,ACCESS_NETWORK_STATE,CHANGE_WIFI_MULTICAST_STATE,ACCESS_WIFI_STATE
 
 # (bool) Automatically accept SDK license
 android.accept_sdk_license = True
@@ -36,14 +36,24 @@ android.accept_sdk_license = True
 # (bool) Skip Android SDK/NDK updates
 android.skip_update = False
 
-# (int) Target Android API: Stable with NDK 25b, fully supported from Android 5 to Android 16+
-android.api = 33
+# (int) Target Android API: Targets Android 15 (runs cleanly on Android 10 through 17+)
+android.api = 35
 
-# (int) Minimum API your APK will support (Android 5.0 through Android 16+)
+# (int) Minimum API your APK will support (Android 5.0 through Android 17+)
 android.minapi = 21
+
+# (int) Android NDK API to use
+android.ndk_api = 21
 
 # (str) Android NDK version to use
 android.ndk = 25b
+
+# (list) Custom Java source directory for hardware Volume-Button PTT Activity
+android.add_src = java_src
+
+# (str) Custom Activity entry point extending PythonActivity for dispatchKeyEvent
+android.entrypoint = org.walkietalkie.pttwalkietalkie.WalkieActivity
+android.activity_class_name = org.walkietalkie.pttwalkietalkie.WalkieActivity
 
 # (list) Architecture to build
 android.archs = armeabi-v7a

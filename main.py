@@ -45,8 +45,36 @@ if HAS_KIVY:
         from jnius import autoclass, PythonJavaClass, java_method
         from android.runnable import run_on_ui_thread
 
+        class WalkieVolumeCallback(PythonJavaClass):
+            """Receives hardware Volume Down/Up events intercepted at Activity.dispatchKeyEvent."""
+            __javainterfaces__ = ['org/walkietalkie/pttwalkietalkie/WalkieActivity$VolumeKeyCallback']
+            __javacontext__ = 'app'
+
+            def __init__(self, app_instance):
+                super().__init__()
+                self.app = app_instance
+                self.pressed_keys = set()
+
+            @java_method('(II)V')
+            def onVolumeKey(self, keyCode, action):
+                try:
+                    if action == 0 and keyCode in (25, 24):  # ACTION_DOWN
+                        was_empty = len(self.pressed_keys) == 0
+                        self.pressed_keys.add(keyCode)
+                        if was_empty:
+                            Clock.schedule_once(lambda dt: self.app.on_ptt_press(), 0)
+                    elif action == 1:  # ACTION_UP or focus loss (keyCode == -1)
+                        if keyCode == -1:
+                            self.pressed_keys.clear()
+                        else:
+                            self.pressed_keys.discard(keyCode)
+                        if len(self.pressed_keys) == 0:
+                            Clock.schedule_once(lambda dt: self.app.on_ptt_release(), 0)
+                except Exception as e:
+                    print(f"WalkieVolumeCallback error: {e}")
+
         class AndroidVolumeKeyListener(PythonJavaClass):
-            """Native Android OnKeyListener that intercepts physical Volume Down & Up keys."""
+            """Fallback OnKeyListener when custom WalkieActivity wrapper is unavailable."""
             __javainterfaces__ = ['android/view/View$OnKeyListener']
             __javacontext__ = 'app'
 
@@ -58,18 +86,17 @@ if HAS_KIVY:
             @java_method('(Landroid/view/View;ILandroid/view/KeyEvent;)Z')
             def onKey(self, view, keyCode, event):
                 try:
-                    # KeyEvent.KEYCODE_VOLUME_DOWN = 25, KEYCODE_VOLUME_UP = 24
                     if keyCode in [25, 24]:
                         action = event.getAction()
-                        if action == 0:  # ACTION_DOWN (Key Pressed)
+                        if action == 0:
                             if not self.is_pressed:
                                 self.is_pressed = True
                                 Clock.schedule_once(lambda dt: self.app.on_ptt_press(), 0)
-                        elif action == 1:  # ACTION_UP (Key Released)
+                        elif action == 1:
                             if self.is_pressed:
                                 self.is_pressed = False
                                 Clock.schedule_once(lambda dt: self.app.on_ptt_release(), 0)
-                        return True  # Consume key event so system volume slider does not appear
+                        return True
                 except Exception as e:
                     print(f"Volume key event error: {e}")
                 return False
@@ -82,15 +109,21 @@ if HAS_KIVY:
     COLOR_BTN_DARK = (0.17, 0.18, 0.22, 1)    # Hardware matte button
 
     def get_actual_battery():
-        """Safely reads battery percentage without crashing on 32-bit Android 10 or Android 16+."""
+        """Reads battery % safely across Android 5 through Android 17+."""
         if platform == 'android':
             try:
                 PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                Context = autoclass('android.content.Context')
+                BatteryManager = autoclass('android.os.BatteryManager')
                 activity = PythonActivity.mActivity
                 if activity:
+                    bm = activity.getSystemService(Context.BATTERY_SERVICE)
+                    if bm:
+                        cap = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                        if 1 <= cap <= 100:
+                            return int(cap)
                     Intent = autoclass('android.content.Intent')
                     IntentFilter = autoclass('android.content.IntentFilter')
-                    BatteryManager = autoclass('android.os.BatteryManager')
                     battery_intent = activity.registerReceiver(None, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
                     if battery_intent:
                         level = battery_intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
@@ -102,22 +135,60 @@ if HAS_KIVY:
         return 85
 
     def get_actual_wifi_bars():
-        """Safely determines network connectivity without throwing Android 10/16 SecurityExceptions."""
+        """Determines network connectivity safely on Android 10 through Android 17+."""
         if platform == 'android':
             try:
                 PythonActivity = autoclass('org.kivy.android.PythonActivity')
                 Context = autoclass('android.content.Context')
+                BuildVersion = autoclass('android.os.Build$VERSION')
                 activity = PythonActivity.mActivity
                 if activity:
                     cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE)
-                    info = cm.getActiveNetworkInfo()
-                    if info and info.isConnected():
-                        tname = str(info.getTypeName()).upper()
-                        return f"{tname}: [||||]"
-                    return "NET: [OFFLINE]"
+                    if cm:
+                        if BuildVersion.SDK_INT >= 23:
+                            NetworkCapabilities = autoclass('android.net.NetworkCapabilities')
+                            net = cm.getActiveNetwork()
+                            if not net:
+                                return "NET: [OFFLINE]"
+                            caps = cm.getNetworkCapabilities(net)
+                            if not caps:
+                                return "NET: [OFFLINE]"
+                            if caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI):
+                                return "WIFI: [||||]"
+                            if caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR):
+                                return "MOBILE: [||||]"
+                            if caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET):
+                                return "ETH: [||||]"
+                            return "NET: [||||]"
+                        info = cm.getActiveNetworkInfo()
+                        if info and info.isConnected():
+                            tname = str(info.getTypeName()).upper()
+                            return f"{tname}: [||||]"
+                        return "NET: [OFFLINE]"
             except Exception as e:
                 print(f"Wi-Fi telemetry error: {e}")
         return "NET: [||||]"
+
+    def _get_root_padding():
+        """Add safe status/navigation bar padding for Android 15/16/17+ Edge-to-Edge displays."""
+        if platform == 'android':
+            try:
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                activity = PythonActivity.mActivity
+                if activity:
+                    res = activity.getResources()
+                    top_pad, bot_pad = 15, 10
+                    sid = res.getIdentifier("status_bar_height", "dimen", "android")
+                    if sid > 0:
+                        top_pad = max(15, min(140, int(res.getDimensionPixelSize(sid)) + 8))
+                    nid = res.getIdentifier("navigation_bar_height", "dimen", "android")
+                    if nid > 0:
+                        bot_pad = max(10, min(140, int(res.getDimensionPixelSize(nid)) + 6))
+                    return [20, top_pad, 20, bot_pad]
+            except Exception:
+                pass
+            return [20, 48, 20, 32]
+        return [20, 15, 20, 10]
 
     def _boost_pcm_desktop(raw_audio, gain):
         """Scale 16-bit PCM bytes using numpy for desktop sounddevice."""
@@ -530,8 +601,8 @@ if HAS_KIVY:
 
             Window.bind(on_key_down=self.on_desktop_key_down, on_key_up=self.on_desktop_key_up)
 
-            # Root Chassis Layout
-            root = BoxLayout(orientation='vertical', padding=[20, 15, 20, 10], spacing=8)
+            # Root Chassis Layout (respects Android 15/16/17+ edge-to-edge bars)
+            root = BoxLayout(orientation='vertical', padding=_get_root_padding(), spacing=8)
 
             with root.canvas.before:
                 Color(*COLOR_BG)
@@ -720,23 +791,41 @@ if HAS_KIVY:
             return root
 
         def attach_android_volume_listener(self):
-            """Attaches native Android OnKeyListener to intercept Volume Down/Up hardware keys."""
-            if platform == 'android':
-                try:
-                    @run_on_ui_thread
-                    def _do_attach():
-                        PythonActivity = autoclass('org.kivy.android.PythonActivity')
-                        activity = PythonActivity.mActivity
-                        if activity:
-                            decor_view = activity.getWindow().getDecorView()
-                            decor_view.setFocusableInTouchMode(True)
-                            decor_view.requestFocus()
-                            self.vol_key_listener = AndroidVolumeKeyListener(self)
-                            decor_view.setOnKeyListener(self.vol_key_listener)
-                            print("[+] Native Android Volume-Down/Up Key Listener registered!")
-                    _do_attach()
-                except Exception as e:
-                    print(f"[!] Failed to attach Android volume key listener: {e}")
+            """Intercepts physical Volume Down/Up side buttons via WalkieActivity.dispatchKeyEvent."""
+            if platform != 'android':
+                return
+            try:
+                @run_on_ui_thread
+                def _do_attach():
+                    try:
+                        WalkieActivity = autoclass('org.walkietalkie.pttwalkietalkie.WalkieActivity')
+                        self.vol_key_cb = WalkieVolumeCallback(self)
+                        WalkieActivity.setVolumeKeyCallback(self.vol_key_cb)
+                        print("[+] WalkieActivity.dispatchKeyEvent Volume PTT hook registered!")
+                        return
+                    except Exception as inner_e:
+                        print(f"[!] WalkieActivity hook fallback: {inner_e}")
+
+                    # Fallback: attach OnKeyListener directly to SDL surface & decorView
+                    self.vol_key_listener = AndroidVolumeKeyListener(self)
+                    PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                    activity = PythonActivity.mActivity
+                    if activity:
+                        try:
+                            layout = activity.mLayout
+                            if layout:
+                                for i in range(layout.getChildCount()):
+                                    child = layout.getChildAt(i)
+                                    child.setFocusableInTouchMode(True)
+                                    child.requestFocus()
+                                    child.setOnKeyListener(self.vol_key_listener)
+                        except Exception:
+                            pass
+                        decor_view = activity.getWindow().getDecorView()
+                        decor_view.setOnKeyListener(self.vol_key_listener)
+                _do_attach()
+            except Exception as e:
+                print(f"[!] Failed to attach Android volume key listener: {e}")
 
         def _update_ptt_border(self, instance, *args):
             self.ptt_border.rounded_rectangle = [
@@ -1021,6 +1110,11 @@ if HAS_KIVY:
                 self.lcd_status.text = f"CLOUD CH {self.current_channel} ({self.peer_count} online)"
             else:
                 self.lcd_status.text = f"LAN CH {self.current_channel} (Local Wi-Fi)"
+
+        def on_pause(self):
+            # Ensure PTT releases if screen turns off or user leaves the app while holding side button
+            self.on_ptt_release()
+            return True
 
         def on_stop(self):
             self._stopping = True
