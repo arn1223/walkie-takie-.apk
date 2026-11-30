@@ -45,34 +45,6 @@ if HAS_KIVY:
         from jnius import autoclass, PythonJavaClass, java_method
         from android.runnable import run_on_ui_thread
 
-        class WalkieVolumeCallback(PythonJavaClass):
-            """Receives hardware Volume Down/Up events intercepted at Activity.dispatchKeyEvent."""
-            __javainterfaces__ = ['org/walkietalkie/pttwalkietalkie/WalkieActivity$VolumeKeyCallback']
-            __javacontext__ = 'app'
-
-            def __init__(self, app_instance):
-                super().__init__()
-                self.app = app_instance
-                self.pressed_keys = set()
-
-            @java_method('(II)V')
-            def onVolumeKey(self, keyCode, action):
-                try:
-                    if action == 0 and keyCode in (25, 24):  # ACTION_DOWN
-                        was_empty = len(self.pressed_keys) == 0
-                        self.pressed_keys.add(keyCode)
-                        if was_empty:
-                            Clock.schedule_once(lambda dt: self.app.on_ptt_press(), 0)
-                    elif action == 1:  # ACTION_UP or focus loss (keyCode == -1)
-                        if keyCode == -1:
-                            self.pressed_keys.clear()
-                        else:
-                            self.pressed_keys.discard(keyCode)
-                        if len(self.pressed_keys) == 0:
-                            Clock.schedule_once(lambda dt: self.app.on_ptt_release(), 0)
-                except Exception as e:
-                    print(f"WalkieVolumeCallback error: {e}")
-
         class AndroidVolumeKeyListener(PythonJavaClass):
             """Fallback OnKeyListener when custom WalkieActivity wrapper is unavailable."""
             __javainterfaces__ = ['android/view/View$OnKeyListener']
@@ -578,15 +550,20 @@ if HAS_KIVY:
             self.cloud_receiver.set_volume(self.volume_steps[self.vol_index])
 
             # Android Runtime Permissions and Hardware Interceptions
+            self._walkie_activity_cls = None
+            self._vol_pressed_keys = set()
             if platform == 'android':
-                from android.permissions import request_permissions, Permission
-                request_permissions([
-                    Permission.RECORD_AUDIO,
-                    Permission.INTERNET,
-                    Permission.ACCESS_NETWORK_STATE,
-                    'android.permission.CHANGE_WIFI_MULTICAST_STATE',
-                    'android.permission.ACCESS_WIFI_STATE'
-                ])
+                try:
+                    from android.permissions import request_permissions, Permission
+                    request_permissions([
+                        Permission.RECORD_AUDIO,
+                        Permission.INTERNET,
+                        Permission.ACCESS_NETWORK_STATE,
+                        'android.permission.CHANGE_WIFI_MULTICAST_STATE',
+                        'android.permission.ACCESS_WIFI_STATE'
+                    ])
+                except Exception as e:
+                    print(f"Permissions request error: {e}")
                 try:
                     PythonActivity = autoclass('org.kivy.android.PythonActivity')
                     Context = autoclass('android.content.Context')
@@ -791,28 +768,28 @@ if HAS_KIVY:
             return root
 
         def attach_android_volume_listener(self):
-            """Intercepts physical Volume Down/Up side buttons via WalkieActivity.dispatchKeyEvent."""
+            """Enable native WalkieActivity volume-key interception (zero cross-thread JNI callbacks)."""
             if platform != 'android':
                 return
             try:
+                WalkieActivity = autoclass('org.walkietalkie.pttwalkietalkie.WalkieActivity')
+                WalkieActivity.enableVolumeIntercept(True)
+                self._walkie_activity_cls = WalkieActivity
+                Clock.schedule_interval(self._poll_walkie_volume_keys, 0.04)
+                print("[+] WalkieActivity volume-button polling enabled!")
+                return
+            except Exception as inner_e:
+                print(f"[!] WalkieActivity hook fallback: {inner_e}")
+
+            try:
                 @run_on_ui_thread
                 def _do_attach():
-                    try:
-                        WalkieActivity = autoclass('org.walkietalkie.pttwalkietalkie.WalkieActivity')
-                        self.vol_key_cb = WalkieVolumeCallback(self)
-                        WalkieActivity.setVolumeKeyCallback(self.vol_key_cb)
-                        print("[+] WalkieActivity.dispatchKeyEvent Volume PTT hook registered!")
-                        return
-                    except Exception as inner_e:
-                        print(f"[!] WalkieActivity hook fallback: {inner_e}")
-
-                    # Fallback: attach OnKeyListener directly to SDL surface & decorView
                     self.vol_key_listener = AndroidVolumeKeyListener(self)
                     PythonActivity = autoclass('org.kivy.android.PythonActivity')
                     activity = PythonActivity.mActivity
                     if activity:
                         try:
-                            layout = activity.mLayout
+                            layout = activity.getLayout()
                             if layout:
                                 for i in range(layout.getChildCount()):
                                     child = layout.getChildAt(i)
@@ -826,6 +803,30 @@ if HAS_KIVY:
                 _do_attach()
             except Exception as e:
                 print(f"[!] Failed to attach Android volume key listener: {e}")
+
+        def _poll_walkie_volume_keys(self, dt):
+            """Drain volume button events queued by WalkieActivity.dispatchKeyEvent."""
+            cls = self._walkie_activity_cls
+            if not cls:
+                return
+            try:
+                while True:
+                    ev = cls.pollVolumeEvent()
+                    if ev < 0:
+                        break
+                    action = (ev >> 8) & 0xFF
+                    key_code = ev & 0xFF
+                    if action == 0 and key_code in (25, 24):
+                        was_empty = len(self._vol_pressed_keys) == 0
+                        self._vol_pressed_keys.add(key_code)
+                        if was_empty:
+                            self.on_ptt_press()
+                    elif action == 1:
+                        self._vol_pressed_keys.discard(key_code)
+                        if len(self._vol_pressed_keys) == 0:
+                            self.on_ptt_release()
+            except Exception as e:
+                print(f"[!] Volume key poll error: {e}")
 
         def _update_ptt_border(self, instance, *args):
             self.ptt_border.rounded_rectangle = [
@@ -1112,13 +1113,31 @@ if HAS_KIVY:
                 self.lcd_status.text = f"LAN CH {self.current_channel} (Local Wi-Fi)"
 
         def on_pause(self):
-            # Ensure PTT releases if screen turns off or user leaves the app while holding side button
+            # Release PTT and restore normal OS volume buttons while app is backgrounded
+            self._vol_pressed_keys.clear()
             self.on_ptt_release()
+            if self._walkie_activity_cls:
+                try:
+                    self._walkie_activity_cls.enableVolumeIntercept(False)
+                except Exception:
+                    pass
             return True
+
+        def on_resume(self):
+            if self._walkie_activity_cls:
+                try:
+                    self._walkie_activity_cls.enableVolumeIntercept(True)
+                except Exception:
+                    pass
 
         def on_stop(self):
             self._stopping = True
             self.want_cloud = False
+            if self._walkie_activity_cls:
+                try:
+                    self._walkie_activity_cls.enableVolumeIntercept(False)
+                except Exception:
+                    pass
             self.lan_transmitter.stop()
             self.lan_receiver.stop()
             self.cloud_transmitter.stop()
@@ -1129,7 +1148,18 @@ if HAS_KIVY:
 
 if __name__ == '__main__':
     if HAS_KIVY:
-        WalkieTalkieApp().run()
+        try:
+            WalkieTalkieApp().run()
+        except Exception:
+            import traceback
+            err_text = traceback.format_exc()
+            print(err_text)
+
+            class CrashReportApp(App):
+                def build(self):
+                    return Label(text=err_text, font_size='12sp')
+
+            CrashReportApp().run()
     else:
         from desktop_gui import run_desktop_app
         run_desktop_app()

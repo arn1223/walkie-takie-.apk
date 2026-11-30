@@ -36,14 +36,11 @@ android.accept_sdk_license = True
 # (bool) Skip Android SDK/NDK updates
 android.skip_update = False
 
-# (int) Target Android API: Targets Android 15 (runs cleanly on Android 10 through 17+)
-android.api = 35
+# (int) Target Android API: Stable with NDK 25b & Kivy 2.2.1; runs cleanly on Android 5 through 17+
+android.api = 33
 
 # (int) Minimum API your APK will support (Android 5.0 through Android 17+)
 android.minapi = 21
-
-# (int) Android NDK API to use
-android.ndk_api = 21
 
 # (str) Android NDK version to use
 android.ndk = 25b
@@ -53,7 +50,6 @@ android.add_src = java_src
 
 # (str) Custom Activity entry point extending PythonActivity for dispatchKeyEvent
 android.entrypoint = org.walkietalkie.pttwalkietalkie.WalkieActivity
-android.activity_class_name = org.walkietalkie.pttwalkietalkie.WalkieActivity
 
 # (list) Architecture to build
 android.archs = armeabi-v7a
