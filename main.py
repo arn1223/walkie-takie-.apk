@@ -1,6 +1,6 @@
+import time
 import socket
 import threading
-import array
 import json
 
 from walkie_net import (
@@ -11,7 +11,12 @@ from walkie_net import (
     MAGIC_HEADER,
     BASE_PORT,
     DEFAULT_RELAY_URL,
+    TX_GAIN,
+    RX_GAIN,
+    HALF_DUPLEX_TAIL,
     SimpleWebSocket,
+    NoiseGate,
+    scale_pcm_bytes,
     generate_device_id,
     normalize_relay_url,
     get_broadcast_targets,
@@ -114,14 +119,6 @@ if HAS_KIVY:
                 print(f"Wi-Fi telemetry error: {e}")
         return "NET: [||||]"
 
-    def _boost_pcm_android(raw_audio, gain):
-        """Scale 16-bit little-endian PCM bytes safely."""
-        usable = len(raw_audio) - (len(raw_audio) % 2)
-        if usable <= 0:
-            return b""
-        samples = array.array('h', raw_audio[:usable])
-        return array.array('h', (min(32767, max(-32768, int(s * gain))) for s in samples)).tobytes()
-
     def _boost_pcm_desktop(raw_audio, gain):
         """Scale 16-bit PCM bytes using numpy for desktop sounddevice."""
         import numpy as np
@@ -132,7 +129,7 @@ if HAS_KIVY:
         return np.clip(audio_data.astype(np.float32) * gain, -32768, 32767).astype(np.int16)
 
     def _create_android_recorder():
-        """Initialize Android AudioRecord safely, checking STATE_INITIALIZED."""
+        """Initialize Android AudioRecord with Voice Communication AEC/NS when supported."""
         AudioRecord = autoclass('android.media.AudioRecord')
         AudioSource = autoclass('android.media.MediaRecorder$AudioSource')
         AudioFormat = autoclass('android.media.AudioFormat')
@@ -143,17 +140,43 @@ if HAS_KIVY:
         if min_buf <= 0:
             min_buf = BUFFER_SIZE
         buf_size = max(min_buf, BUFFER_SIZE)
-        recorder = AudioRecord(
-            AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT, buf_size
-        )
-        if recorder.getState() != AudioRecord.STATE_INITIALIZED:
+
+        recorder = None
+        for source in (AudioSource.VOICE_COMMUNICATION, AudioSource.MIC):
+            cand = AudioRecord(
+                source, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, buf_size
+            )
+            if cand.getState() == AudioRecord.STATE_INITIALIZED:
+                recorder = cand
+                break
             try:
-                recorder.release()
+                cand.release()
             except Exception:
                 pass
+
+        if recorder is None:
             raise RuntimeError("Mic permission needed or audio busy")
-        return recorder, min(buf_size, BUFFER_SIZE * 2)
+
+        effects = []
+        try:
+            session_id = recorder.getAudioSessionId()
+            AEC = autoclass('android.media.audiofx.AcousticEchoCanceler')
+            if AEC.isAvailable():
+                aec = AEC.create(session_id)
+                if aec:
+                    aec.setEnabled(True)
+                    effects.append(aec)
+            NS = autoclass('android.media.audiofx.NoiseSuppressor')
+            if NS.isAvailable():
+                ns = NS.create(session_id)
+                if ns:
+                    ns.setEnabled(True)
+                    effects.append(ns)
+        except Exception as e:
+            print(f"[Audio] FX init skipped: {e}")
+
+        return recorder, min(buf_size, BUFFER_SIZE), effects
 
     def _create_android_track():
         """Initialize Android AudioTrack on STREAM_MUSIC loudspeaker safely."""
@@ -209,16 +232,20 @@ if HAS_KIVY:
 
         def _record_loop(self):
             header = MAGIC_HEADER + self.device_id + bytes([self.channel])
+            gate = NoiseGate()
             try:
                 if platform == 'android':
-                    recorder, chunk_bytes = _create_android_recorder()
+                    recorder, chunk_bytes, effects = _create_android_recorder()
                     recorder.startRecording()
                     byte_buf = bytearray(chunk_bytes)
                     try:
                         while self.is_recording:
                             read_bytes = recorder.read(byte_buf, 0, len(byte_buf))
                             if read_bytes > 0:
-                                boosted = _boost_pcm_android(bytes(byte_buf[:read_bytes]), 2.5)
+                                raw = bytes(byte_buf[:read_bytes])
+                                if not gate.allow_bytes(raw):
+                                    continue
+                                boosted = scale_pcm_bytes(raw, TX_GAIN)
                                 if boosted:
                                     self._send_packet(header + boosted)
                     finally:
@@ -230,13 +257,20 @@ if HAS_KIVY:
                             recorder.release()
                         except Exception:
                             pass
+                        for fx in effects:
+                            try:
+                                fx.release()
+                            except Exception:
+                                pass
                 else:
                     import sounddevice as sd
                     import numpy as np
                     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype='int16', blocksize=CHUNK_SIZE) as stream:
                         while self.is_recording:
                             data, _ = stream.read(CHUNK_SIZE)
-                            boosted = np.clip(data.astype(np.float32) * 2.5, -32768, 32767).astype(np.int16)
+                            if not gate.allow_numpy(data):
+                                continue
+                            boosted = np.clip(data.astype(np.float32) * TX_GAIN, -32768, 32767).astype(np.int16)
                             self._send_packet(header + boosted.tobytes())
             except Exception as e:
                 print(f"[TX] Capture error: {e}")
@@ -276,9 +310,10 @@ if HAS_KIVY:
 
     class BaseReceiver:
         """Handles audio output track management on Android and Desktop."""
-        def __init__(self, device_id, on_speaker_detected):
+        def __init__(self, device_id, on_speaker_detected, is_rx_muted=None):
             self.device_id = device_id
             self.on_speaker_detected = on_speaker_detected
+            self.is_rx_muted = is_rx_muted
             self.running = False
             self.channel = 1
             self.volume_factor = 1.0
@@ -322,6 +357,8 @@ if HAS_KIVY:
         def _play_packet(self, packet):
             if not self.running or not packet or len(packet) < 9:
                 return
+            if self.is_rx_muted and self.is_rx_muted():
+                return
             if packet[:4] != MAGIC_HEADER:
                 return
             if packet[4:8] == self.device_id or packet[8] != self.channel:
@@ -331,14 +368,14 @@ if HAS_KIVY:
 
             self.on_speaker_detected(packet[4:8].decode('ascii', errors='ignore'))
             raw_audio = packet[9:]
-            current_gain = self.volume_factor * 3.5
+            current_gain = self.volume_factor * RX_GAIN
 
             with self._player_lock:
                 if not self._player:
                     return
                 try:
                     if platform == 'android':
-                        boosted = _boost_pcm_android(raw_audio, current_gain)
+                        boosted = scale_pcm_bytes(raw_audio, current_gain)
                         if boosted:
                             self._player.write(boosted, 0, len(boosted))
                     else:
@@ -364,8 +401,8 @@ if HAS_KIVY:
 
     class GroupReceiver(BaseReceiver):
         """Listens for LAN UDP broadcast audio packets and plays them."""
-        def __init__(self, device_id, on_speaker_detected):
-            super().__init__(device_id, on_speaker_detected)
+        def __init__(self, device_id, on_speaker_detected, is_rx_muted=None):
+            super().__init__(device_id, on_speaker_detected, is_rx_muted=is_rx_muted)
             self.thread = None
             self.sock = None
 
@@ -445,6 +482,7 @@ if HAS_KIVY:
             self.vol_index = 3  # Default 100%
             self.speaker_reset_event = None
             self.is_transmitting = False
+            self.mute_rx_until = 0.0
 
             # Network state
             self.net_mode = "lan"
@@ -456,15 +494,16 @@ if HAS_KIVY:
             self.peer_count = 0
             self.ws_client = None
 
-            # Transmitters / Receivers
+            # Transmitters / Receivers (half-duplex mute while transmitting + tail)
+            rx_muted = lambda: self.is_transmitting or time.time() < self.mute_rx_until
             self.lan_transmitter = GroupTransmitter(self.device_id, on_error=self._handle_tx_error)
-            self.lan_receiver = GroupReceiver(self.device_id, self.handle_speaker_detected)
+            self.lan_receiver = GroupReceiver(self.device_id, self.handle_speaker_detected, is_rx_muted=rx_muted)
             self.lan_receiver.set_volume(self.volume_steps[self.vol_index])
 
             self.cloud_transmitter = CloudTransmitter(
                 self.device_id, lambda: self.ws_client, on_error=self._handle_tx_error
             )
-            self.cloud_receiver = CloudReceiver(self.device_id, self.handle_speaker_detected)
+            self.cloud_receiver = CloudReceiver(self.device_id, self.handle_speaker_detected, is_rx_muted=rx_muted)
             self.cloud_receiver.set_volume(self.volume_steps[self.vol_index])
 
             # Android Runtime Permissions and Hardware Interceptions
@@ -960,6 +999,7 @@ if HAS_KIVY:
         def on_ptt_release(self):
             if not self.is_transmitting:
                 return
+            self.mute_rx_until = time.time() + HALF_DUPLEX_TAIL
             self.is_transmitting = False
             self.cloud_transmitter.stop()
             self.lan_transmitter.stop()

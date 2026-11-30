@@ -13,7 +13,11 @@ from walkie_net import (
     MAGIC_HEADER,
     BASE_PORT,
     DEFAULT_RELAY_URL,
+    TX_GAIN,
+    RX_GAIN,
+    HALF_DUPLEX_TAIL,
     SimpleWebSocket,
+    NoiseGate,
     generate_device_id,
     normalize_relay_url,
     get_broadcast_targets,
@@ -26,8 +30,13 @@ DTYPE = 'int16'
 MY_DEVICE_ID = generate_device_id("PC")
 running = True
 is_transmitting = False
+mute_rx_until = 0.0
 current_channel = 1
 active_ws = None
+
+
+def _rx_is_muted():
+    return is_transmitting or time.time() < mute_rx_until
 
 
 def send_loop_lan(extra_peers: list):
@@ -36,11 +45,15 @@ def send_loop_lan(extra_peers: list):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
 
+    gate = NoiseGate()
     try:
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE, blocksize=CHUNK_SIZE) as stream:
             while running:
                 audio_chunk, _ = stream.read(CHUNK_SIZE)
                 if not is_transmitting:
+                    gate.reset()
+                    continue
+                if not gate.allow_numpy(audio_chunk):
                     continue
                 ch = current_channel
                 port = BASE_PORT + ch
@@ -49,7 +62,7 @@ def send_loop_lan(extra_peers: list):
                     targets.append((peer, port))
 
                 header = MAGIC_HEADER + MY_DEVICE_ID + bytes([ch])
-                boosted = np.clip(audio_chunk.astype(np.float32) * 2.5, -32768, 32767).astype(np.int16)
+                boosted = np.clip(audio_chunk.astype(np.float32) * TX_GAIN, -32768, 32767).astype(np.int16)
                 packet = header + boosted.tobytes()
                 for addr, p in targets:
                     try:
@@ -98,6 +111,8 @@ def receive_loop_lan():
 
             if not packet or len(packet) < 9 or packet[:4] != MAGIC_HEADER:
                 continue
+            if _rx_is_muted():
+                continue
             if packet[4:8] == MY_DEVICE_ID or packet[8] != ch:
                 continue
 
@@ -106,7 +121,7 @@ def receive_loop_lan():
             if usable <= 0:
                 continue
             audio_data = np.frombuffer(raw_audio[:usable], dtype=np.int16)
-            boosted = np.clip(audio_data.astype(np.float32) * 3.0, -32768, 32767).astype(np.int16)
+            boosted = np.clip(audio_data.astype(np.float32) * RX_GAIN, -32768, 32767).astype(np.int16)
             stream.write(boosted)
 
     if sock:
@@ -119,16 +134,20 @@ def receive_loop_lan():
 def send_loop_cloud():
     """Continuously drains mic and sends audio over active WebSocket when is_transmitting is True."""
     global running, is_transmitting, current_channel, active_ws
+    gate = NoiseGate()
     try:
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE, blocksize=CHUNK_SIZE) as stream:
             while running:
                 audio_chunk, _ = stream.read(CHUNK_SIZE)
                 ws = active_ws
                 if not is_transmitting or not ws or not ws.connected:
+                    gate.reset()
+                    continue
+                if not gate.allow_numpy(audio_chunk):
                     continue
                 ch = current_channel
                 header = MAGIC_HEADER + MY_DEVICE_ID + bytes([ch])
-                boosted = np.clip(audio_chunk.astype(np.float32) * 2.5, -32768, 32767).astype(np.int16)
+                boosted = np.clip(audio_chunk.astype(np.float32) * TX_GAIN, -32768, 32767).astype(np.int16)
                 ws.send_binary(header + boosted.tobytes())
     except Exception as e:
         print(f"[!] Mic input error: {e}")
@@ -143,6 +162,8 @@ def run_cloud_connection(relay_url: str, out_stream):
         if opcode == 0x02:
             if not data or len(data) < 9 or data[:4] != MAGIC_HEADER:
                 return
+            if _rx_is_muted():
+                return
             if data[4:8] == MY_DEVICE_ID or data[8] != current_channel:
                 return
             raw_audio = data[9:]
@@ -150,7 +171,7 @@ def run_cloud_connection(relay_url: str, out_stream):
             if usable <= 0:
                 return
             audio_data = np.frombuffer(raw_audio[:usable], dtype=np.int16)
-            boosted = np.clip(audio_data.astype(np.float32) * 3.0, -32768, 32767).astype(np.int16)
+            boosted = np.clip(audio_data.astype(np.float32) * RX_GAIN, -32768, 32767).astype(np.int16)
             try:
                 out_stream.write(boosted)
             except Exception:
@@ -203,7 +224,7 @@ def run_cloud_connection(relay_url: str, out_stream):
 
 def input_command_loop(use_cloud: bool):
     """Handle interactive Enter-to-talk, channel switching (1-6), and quit (q)."""
-    global is_transmitting, running, current_channel, active_ws
+    global is_transmitting, mute_rx_until, running, current_channel, active_ws
     try:
         while running:
             cmd = input().strip().lower()
@@ -216,12 +237,14 @@ def input_command_loop(use_cloud: bool):
                     active_ws.send_text(json.dumps({"type": "join", "channel": current_channel}))
                 continue
 
-            is_transmitting = not is_transmitting
             if is_transmitting:
+                mute_rx_until = time.time() + HALF_DUPLEX_TAIL
+                is_transmitting = False
+                print(f"-- [MUTED] Listening on Channel {current_channel}... --")
+            else:
+                is_transmitting = True
                 mode_tag = "Cloud Relay" if use_cloud else "LAN Broadcast"
                 print(f">> [TALKING on CH {current_channel} via {mode_tag}...] Press [ENTER] to mute <<")
-            else:
-                print(f"-- [MUTED] Listening on Channel {current_channel}... --")
     except (KeyboardInterrupt, EOFError):
         pass
     finally:

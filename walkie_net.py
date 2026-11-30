@@ -7,6 +7,8 @@ import os
 import ssl
 import json
 import time
+import math
+import array
 import socket
 import struct
 import base64
@@ -23,6 +25,66 @@ MAGIC_HEADER = b'WALK'
 BASE_PORT = 50000
 
 DEFAULT_RELAY_URL = "wss://walkie-takie-relay.onrender.com/ws"
+
+# Echo-prevention & balanced voice gain settings
+TX_GAIN = 1.4
+RX_GAIN = 1.8
+HALF_DUPLEX_TAIL = 0.30  # Mute speaker for 300ms after releasing PTT
+NOISE_GATE_RMS = 90      # Suppresses faint room bleed / hiss when idle
+
+
+def scale_pcm_bytes(raw_audio, gain):
+    """Scale 16-bit signed PCM bytes cleanly with saturation clamping."""
+    usable = len(raw_audio) - (len(raw_audio) % 2)
+    if usable <= 0:
+        return b""
+    samples = array.array('h', raw_audio[:usable])
+    if abs(gain - 1.0) < 0.02:
+        return samples.tobytes()
+    return array.array('h', (min(32767, max(-32768, int(s * gain))) for s in samples)).tobytes()
+
+
+class NoiseGate:
+    """Simple RMS noise gate with hangover tail to suppress room echo & mic hiss."""
+
+    def __init__(self, threshold_rms=NOISE_GATE_RMS, hold_chunks=6):
+        self.threshold_rms = threshold_rms
+        self.hold_chunks = hold_chunks
+        self._hold = 0
+
+    def reset(self):
+        self._hold = 0
+
+    def allow_bytes(self, raw_audio):
+        """Return True if PCM bytes contain voice above threshold (or inside hold tail)."""
+        usable = len(raw_audio) - (len(raw_audio) % 2)
+        if usable <= 0:
+            return False
+        samples = array.array('h', raw_audio[:usable])[::4]
+        if not samples:
+            return False
+        rms = math.sqrt(sum(s * s for s in samples) / len(samples))
+        if rms >= self.threshold_rms:
+            self._hold = self.hold_chunks
+            return True
+        if self._hold > 0:
+            self._hold -= 1
+            return True
+        return False
+
+    def allow_numpy(self, arr):
+        """Return True if int16 numpy array contains voice above threshold."""
+        if arr.size == 0:
+            return False
+        sub = arr.ravel()[::4].astype(float)
+        rms = math.sqrt(float((sub * sub).mean()))
+        if rms >= self.threshold_rms:
+            self._hold = self.hold_chunks
+            return True
+        if self._hold > 0:
+            self._hold -= 1
+            return True
+        return False
 
 
 def generate_device_id(prefix=""):

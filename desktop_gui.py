@@ -5,6 +5,7 @@ or launched directly via `python desktop_gui.py`.
 """
 
 import json
+import time
 import queue
 import threading
 import tkinter as tk
@@ -19,7 +20,11 @@ from walkie_net import (
     MAGIC_HEADER,
     BASE_PORT,
     DEFAULT_RELAY_URL,
+    TX_GAIN,
+    RX_GAIN,
+    HALF_DUPLEX_TAIL,
     SimpleWebSocket,
+    NoiseGate,
     generate_device_id,
     normalize_relay_url,
     get_broadcast_targets,
@@ -63,6 +68,7 @@ class DesktopWalkieGUI:
         self.peer_count = 0
 
         self.is_transmitting = False
+        self.mute_rx_until = 0.0
         self._tx_lock = threading.Lock()
         self._out_stream = None
         self._out_lock = threading.Lock()
@@ -277,12 +283,14 @@ class DesktopWalkieGUI:
     def _play_pcm(self, raw_audio, sender_id):
         if not self.is_powered_on or self.volume_factor <= 0.01:
             return
+        if self.is_transmitting or time.time() < self.mute_rx_until:
+            return
         usable = len(raw_audio) - (len(raw_audio) % 2)
         if usable <= 0:
             return
         self._post_ui(lambda sid=sender_id: self._show_speaker(sid))
         audio_data = np.frombuffer(raw_audio[:usable], dtype=np.int16)
-        gain = self.volume_factor * 3.5
+        gain = self.volume_factor * RX_GAIN
         boosted = np.clip(audio_data.astype(np.float32) * gain, -32768, 32767).astype(np.int16)
         with self._out_lock:
             if self._out_stream:
@@ -548,6 +556,7 @@ class DesktopWalkieGUI:
         with self._tx_lock:
             if not self.is_transmitting:
                 return
+            self.mute_rx_until = time.time() + HALF_DUPLEX_TAIL
             self.is_transmitting = False
 
         self.ptt_btn.configure(
@@ -566,11 +575,14 @@ class DesktopWalkieGUI:
             lan_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
             targets = get_broadcast_targets(BASE_PORT + ch)
 
+        gate = NoiseGate()
         try:
             with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype='int16', blocksize=CHUNK_SIZE) as stream:
                 while self.is_transmitting and not self._closing:
                     data, _ = stream.read(CHUNK_SIZE)
-                    boosted = np.clip(data.astype(np.float32) * 2.5, -32768, 32767).astype(np.int16)
+                    if not gate.allow_numpy(data):
+                        continue
+                    boosted = np.clip(data.astype(np.float32) * TX_GAIN, -32768, 32767).astype(np.int16)
                     packet = header + boosted.tobytes()
                     if self.net_mode == "cloud":
                         ws = self.ws_client
