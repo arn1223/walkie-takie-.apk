@@ -51,8 +51,8 @@ class DesktopWalkieGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Retro Walkie-Talkie (PC)")
-        self.root.geometry("420x740")
-        self.root.minsize(370, 660)
+        self.root.geometry("410x660")
+        self.root.minsize(360, 560)
         self.root.configure(bg=COLOR_BG)
 
         self.friends_store = FriendsStore()
@@ -243,7 +243,7 @@ class DesktopWalkieGUI:
             text="( )  TAP TO TALK & LISTEN  ( )\n[Tap Spacebar or Click — Stays Active Until Tapped]",
             fg="#EAEAEA", bg="#23252D",
             activebackground="#00B33C", activeforeground="#FFFFFF",
-            bd=2, highlightbackground=COLOR_LCD_GREEN, pady=20,
+            bd=2, highlightbackground=COLOR_LCD_GREEN, pady=14,
             font=("Consolas", 12, "bold"), cursor="hand2"
         )
         self.ptt_btn.pack(fill=tk.X, padx=pad, pady=(6, 10))

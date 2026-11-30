@@ -26,6 +26,7 @@ from walkie_friends import (
     normalize_invite_code,
     generate_invite_code,
     invite_code_to_channel,
+    compute_wire_channel,
 )
 
 try:
@@ -1132,14 +1133,16 @@ if HAS_KIVY:
                 self.friends_btn.text = f"FRIENDS & INVITE ({total})"
 
         def copy_fixed_id(self):
+            msg = f"Your Fixed ID: {self.fixed_id}"
             if Clipboard:
                 try:
                     Clipboard.copy(self.fixed_id)
-                    self.lcd_status.text = f"Copied Fixed ID: {self.fixed_id}"
-                    return
+                    msg = f"Copied Fixed ID: {self.fixed_id}"
                 except Exception:
                     pass
-            self.lcd_status.text = f"Your Fixed ID: {self.fixed_id}"
+            self.lcd_status.text = msg
+            if self._friends_popup_status:
+                self._friends_popup_status.text = msg
 
         def _on_presence_update(self, online_ids):
             self.online_friends = online_ids
