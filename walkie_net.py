@@ -15,9 +15,10 @@ import base64
 import random
 import string
 import threading
+import collections
 
 SAMPLE_RATE = 16000
-CHUNK_SIZE = 1024
+CHUNK_SIZE = 512
 DTYPE_BYTES = 2
 BUFFER_SIZE = CHUNK_SIZE * DTYPE_BYTES
 
@@ -26,11 +27,11 @@ BASE_PORT = 50000
 
 DEFAULT_RELAY_URL = "wss://walkie-takie-relay.onrender.com/ws"
 
-# Echo-prevention & balanced voice gain settings
-TX_GAIN = 1.4
-RX_GAIN = 1.8
-HALF_DUPLEX_TAIL = 0.30  # Mute speaker for 300ms after releasing PTT
-NOISE_GATE_RMS = 90      # Suppresses faint room bleed / hiss when idle
+# Full-duplex voice gain & echo-suppression settings
+TX_GAIN = 1.05
+RX_GAIN = 1.5
+HALF_DUPLEX_TAIL = 0.0   # Full-duplex enabled: keep listening while transmitting
+NOISE_GATE_RMS = 180     # Suppresses room echo bleed & idle mic hiss
 
 
 def scale_pcm_bytes(raw_audio, gain):
@@ -47,7 +48,7 @@ def scale_pcm_bytes(raw_audio, gain):
 class NoiseGate:
     """Simple RMS noise gate with hangover tail to suppress room echo & mic hiss."""
 
-    def __init__(self, threshold_rms=NOISE_GATE_RMS, hold_chunks=6):
+    def __init__(self, threshold_rms=NOISE_GATE_RMS, hold_chunks=8):
         self.threshold_rms = threshold_rms
         self.hold_chunks = hold_chunks
         self._hold = 0
@@ -85,6 +86,64 @@ class NoiseGate:
             self._hold -= 1
             return True
         return False
+
+
+class AudioPlaybackQueue:
+    """Bounded playback queue that decouples WS receive from audio hardware and drops stale lag."""
+
+    def __init__(self, max_packets=6, on_packet=None):
+        self.max_packets = max_packets
+        self.on_packet = on_packet
+        self._q = collections.deque()
+        self._cond = threading.Condition()
+        self._running = False
+        self._thread = None
+
+    def start(self):
+        with self._cond:
+            if self._running:
+                return
+            self._running = True
+            self._q.clear()
+            self._thread = threading.Thread(target=self._worker, daemon=True)
+            self._thread.start()
+
+    def stop(self):
+        with self._cond:
+            self._running = False
+            self._q.clear()
+            self._cond.notify_all()
+        t = self._thread
+        if t and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=1.0)
+        self._thread = None
+
+    def clear(self):
+        with self._cond:
+            self._q.clear()
+
+    def push(self, packet):
+        with self._cond:
+            if not self._running:
+                return
+            while len(self._q) >= self.max_packets:
+                self._q.popleft()
+            self._q.append(packet)
+            self._cond.notify()
+
+    def _worker(self):
+        while True:
+            with self._cond:
+                while self._running and not self._q:
+                    self._cond.wait(timeout=0.5)
+                if not self._running:
+                    return
+                pkt = self._q.popleft()
+            if self.on_packet:
+                try:
+                    self.on_packet(pkt)
+                except Exception as e:
+                    print(f"[AudioQueue] Worker error: {e}")
 
 
 def generate_device_id(prefix=""):

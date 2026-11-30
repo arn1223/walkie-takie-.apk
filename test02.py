@@ -15,28 +15,60 @@ from walkie_net import (
     DEFAULT_RELAY_URL,
     TX_GAIN,
     RX_GAIN,
-    HALF_DUPLEX_TAIL,
     SimpleWebSocket,
     NoiseGate,
-    generate_device_id,
+    AudioPlaybackQueue,
     normalize_relay_url,
     get_broadcast_targets,
     get_my_ip,
+)
+from walkie_friends import (
+    FriendsStore,
+    normalize_fixed_id,
+    normalize_invite_code,
+    generate_invite_code,
+    compute_wire_channel,
 )
 
 CHANNELS = 1
 DTYPE = 'int16'
 
-MY_DEVICE_ID = generate_device_id("PC")
+friends_store = FriendsStore()
+MY_FIXED_ID = friends_store.fixed_id
+MY_DEVICE_ID = friends_store.device_id_bytes
 running = True
 is_transmitting = False
-mute_rx_until = 0.0
 current_channel = 1
+is_private_mode = False
+active_invite_code = ""
+pending_invite = None
 active_ws = None
+rx_queue = None
 
 
-def _rx_is_muted():
-    return is_transmitting or time.time() < mute_rx_until
+def _wire_channel() -> int:
+    return compute_wire_channel(current_channel, is_private_mode, active_invite_code)
+
+
+def _room_label() -> str:
+    if active_invite_code:
+        return f"INV {active_invite_code}"
+    prefix = "PVT" if is_private_mode else "PUB"
+    return f"{prefix} CH {current_channel}"
+
+
+def _send_cloud_join(ws=None):
+    target_ws = ws or active_ws
+    if not target_ws or not target_ws.connected:
+        return
+    payload = {
+        "type": "join",
+        "channel": _wire_channel(),
+        "device_id": MY_FIXED_ID,
+    }
+    if active_invite_code:
+        payload["invite_code"] = active_invite_code
+    target_ws.send_text(json.dumps(payload))
 
 
 def send_loop_lan(extra_peers: list):
@@ -55,7 +87,7 @@ def send_loop_lan(extra_peers: list):
                     continue
                 if not gate.allow_numpy(audio_chunk):
                     continue
-                ch = current_channel
+                ch = _wire_channel()
                 port = BASE_PORT + ch
                 targets = get_broadcast_targets(port)
                 for peer in extra_peers:
@@ -74,14 +106,14 @@ def send_loop_lan(extra_peers: list):
 
 
 def receive_loop_lan():
-    """Listens for LAN UDP broadcasts on the active channel."""
-    global running, current_channel
+    """Listens for LAN UDP broadcasts on the active room/channel (always listening)."""
+    global running
     sock = None
     bound_channel = None
 
-    with sd.OutputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE, blocksize=CHUNK_SIZE) as stream:
+    with sd.OutputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE, blocksize=0) as stream:
         while running:
-            ch = current_channel
+            ch = _wire_channel()
             if ch != bound_channel or sock is None:
                 if sock:
                     try:
@@ -95,7 +127,7 @@ def receive_loop_lan():
                     sock.settimeout(0.5)
                     sock.bind(('', port))
                     bound_channel = ch
-                    print(f"[*] LAN Receiver listening on Channel {ch} (Port {port})...")
+                    print(f"[*] LAN Receiver listening on {_room_label()} (Wire CH {ch}, Port {port})...")
                 except Exception as e:
                     print(f"[!] Bind error on port {port}: {e}")
                     time.sleep(1.0)
@@ -110,8 +142,6 @@ def receive_loop_lan():
                 continue
 
             if not packet or len(packet) < 9 or packet[:4] != MAGIC_HEADER:
-                continue
-            if _rx_is_muted():
                 continue
             if packet[4:8] == MY_DEVICE_ID or packet[8] != ch:
                 continue
@@ -133,7 +163,7 @@ def receive_loop_lan():
 
 def send_loop_cloud():
     """Continuously drains mic and sends audio over active WebSocket when is_transmitting is True."""
-    global running, is_transmitting, current_channel, active_ws
+    global running, is_transmitting, active_ws
     gate = NoiseGate()
     try:
         with sd.InputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE, blocksize=CHUNK_SIZE) as stream:
@@ -145,7 +175,7 @@ def send_loop_cloud():
                     continue
                 if not gate.allow_numpy(audio_chunk):
                     continue
-                ch = current_channel
+                ch = _wire_channel()
                 header = MAGIC_HEADER + MY_DEVICE_ID + bytes([ch])
                 boosted = np.clip(audio_chunk.astype(np.float32) * TX_GAIN, -32768, 32767).astype(np.int16)
                 ws.send_binary(header + boosted.tobytes())
@@ -155,35 +185,66 @@ def send_loop_cloud():
 
 def run_cloud_connection(relay_url: str, out_stream):
     """Connect and automatically maintain/reconnect the WebSocket relay connection."""
-    global running, current_channel, active_ws
+    global running, active_ws, rx_queue, pending_invite
     reconnect_event = threading.Event()
 
+    def _play_cloud_packet(data):
+        if not running:
+            return
+        if data[4:8] == MY_DEVICE_ID or data[8] != _wire_channel():
+            return
+        raw_audio = data[9:]
+        usable = len(raw_audio) - (len(raw_audio) % 2)
+        if usable <= 0:
+            return
+        audio_data = np.frombuffer(raw_audio[:usable], dtype=np.int16)
+        boosted = np.clip(audio_data.astype(np.float32) * RX_GAIN, -32768, 32767).astype(np.int16)
+        try:
+            out_stream.write(boosted)
+        except Exception:
+            pass
+
+    rx_queue = AudioPlaybackQueue(max_packets=6, on_packet=_play_cloud_packet)
+    rx_queue.start()
+
     def on_ws_message(data, opcode):
+        global pending_invite
         if opcode == 0x02:
             if not data or len(data) < 9 or data[:4] != MAGIC_HEADER:
                 return
-            if _rx_is_muted():
+            if data[4:8] == MY_DEVICE_ID or data[8] != _wire_channel():
                 return
-            if data[4:8] == MY_DEVICE_ID or data[8] != current_channel:
-                return
-            raw_audio = data[9:]
-            usable = len(raw_audio) - (len(raw_audio) % 2)
-            if usable <= 0:
-                return
-            audio_data = np.frombuffer(raw_audio[:usable], dtype=np.int16)
-            boosted = np.clip(audio_data.astype(np.float32) * RX_GAIN, -32768, 32767).astype(np.int16)
-            try:
-                out_stream.write(boosted)
-            except Exception:
-                pass
+            rx_queue.push(data)
         elif opcode == 0x01:
             try:
                 msg = json.loads(data.decode('utf-8'))
                 mtype = msg.get("type")
                 if mtype == "joined":
-                    print(f"[+] Joined Channel {msg.get('channel')} ({msg.get('peers', 1)} device(s) online)")
+                    code = msg.get("invite_code") or "PUBLIC/PRIVATE"
+                    print(f"[+] Joined wire CH {msg.get('channel')} ({code}) - {msg.get('peers', 1)} online")
                 elif mtype == "peers":
-                    print(f"[*] Channel {msg.get('channel')} now has {msg.get('count', 1)} device(s) online")
+                    if msg.get("channel") == _wire_channel() and msg.get("invite_code", "") == active_invite_code:
+                        print(f"[*] {_room_label()} now has {msg.get('count', 1)} device(s) online")
+                elif mtype == "presence":
+                    online = set(msg.get("online") or [])
+                    print(f"\n[*] Fixed ID: {MY_FIXED_ID} | Saved Friends:")
+                    for f in friends_store.list_friends():
+                        tag = "ON " if f["id"] in online else "OFF"
+                        print(f"    [{tag}] {f['name']} ({f['id']})")
+                elif mtype == "invite_incoming":
+                    pending_invite = msg
+                    who = friends_store.display_name(msg.get("from", ""))
+                    print(f"\n[!] INVITE from {who} -> Room {msg.get('invite_code')}! Type /accept or /decline")
+                elif mtype == "invite_status":
+                    who = friends_store.display_name(msg.get("to", ""))
+                    code = msg.get("invite_code", "")
+                    if msg.get("ok"):
+                        print(f"[+] Invite sent to {who} (Room {code})")
+                    else:
+                        print(f"[!] {who} is offline (share code {code})")
+                elif mtype == "invite_reply":
+                    who = friends_store.display_name(msg.get("from", ""))
+                    print(f"[*] {who} {'ACCEPTED' if msg.get('accepted') else 'DECLINED'} invite")
                 elif mtype == "info":
                     print(f"[Server] {msg.get('message', '')}")
             except Exception:
@@ -209,7 +270,7 @@ def run_cloud_connection(relay_url: str, out_stream):
                 break
             if ok:
                 active_ws = ws
-                ws.send_text(json.dumps({"type": "join", "channel": current_channel}))
+                _send_cloud_join(ws)
                 reconnect_event.wait()
                 active_ws = None
                 ws.close()
@@ -223,28 +284,119 @@ def run_cloud_connection(relay_url: str, out_stream):
 
 
 def input_command_loop(use_cloud: bool):
-    """Handle interactive Enter-to-talk, channel switching (1-6), and quit (q)."""
-    global is_transmitting, mute_rx_until, running, current_channel, active_ws
+    """Handle Enter full-duplex talk/mute toggle, channel/mode/invite commands, and quit."""
+    global is_transmitting, running, current_channel, is_private_mode, active_invite_code, pending_invite
     try:
         while running:
-            cmd = input().strip().lower()
+            raw_cmd = input().strip()
+            cmd = raw_cmd.lower()
             if cmd == 'q':
                 break
             if cmd in ['1', '2', '3', '4', '5', '6']:
+                active_invite_code = ""
                 current_channel = int(cmd)
-                print(f"[+] Switched to Channel {current_channel}")
+                if rx_queue:
+                    rx_queue.clear()
+                print(f"[+] Switched to {_room_label()}")
+                if use_cloud:
+                    _send_cloud_join()
+                continue
+            if cmd in ('p', '/private'):
+                active_invite_code = ""
+                is_private_mode = True
+                if rx_queue:
+                    rx_queue.clear()
+                print(f"[+] Private Isolated Mode: {_room_label()}")
+                if use_cloud:
+                    _send_cloud_join()
+                continue
+            if cmd in ('u', '/public'):
+                active_invite_code = ""
+                is_private_mode = False
+                if rx_queue:
+                    rx_queue.clear()
+                print(f"[+] Public Mode: {_room_label()}")
+                if use_cloud:
+                    _send_cloud_join()
+                continue
+            if cmd == '/friends':
+                friends = friends_store.list_friends()
+                print(f"[*] My Fixed ID: {MY_FIXED_ID} | Saved Friends ({len(friends)}):")
+                for f in friends:
+                    print(f"    - {f['name']} ({f['id']})")
+                if use_cloud and active_ws and active_ws.connected and friends:
+                    active_ws.send_text(json.dumps({"type": "presence", "ids": friends_store.friend_ids()}))
+                continue
+            if cmd.startswith('/add '):
+                parts = raw_cmd[5:].strip().split(maxsplit=1)
+                fid = parts[0] if parts else ""
+                fname = parts[1] if len(parts) > 1 else ""
+                _, msg = friends_store.add_friend(fid, fname)
+                print(f"[*] {msg}")
+                continue
+            if cmd.startswith('/invite '):
+                fid = normalize_fixed_id(raw_cmd[8:])
+                if not fid or fid == MY_FIXED_ID:
+                    print("[!] Enter valid 4-char friend ID (not your own)")
+                    continue
+                if not active_invite_code:
+                    active_invite_code = generate_invite_code()
+                    is_private_mode = True
+                    if rx_queue:
+                        rx_queue.clear()
+                    if use_cloud:
+                        _send_cloud_join()
                 if use_cloud and active_ws and active_ws.connected:
-                    active_ws.send_text(json.dumps({"type": "join", "channel": current_channel}))
+                    active_ws.send_text(json.dumps({
+                        "type": "invite", "to": fid, "from": MY_FIXED_ID,
+                        "invite_code": active_invite_code, "channel": _wire_channel(),
+                    }))
+                else:
+                    print(f"[*] Share Private Invite Code {active_invite_code} with {fid}")
+                continue
+            if cmd == '/code' or cmd.startswith('/code '):
+                arg = raw_cmd[5:].strip()
+                code = normalize_invite_code(arg) if arg else generate_invite_code()
+                if not code:
+                    print("[!] Code must be 4-12 letters/digits")
+                    continue
+                active_invite_code = code
+                is_private_mode = True
+                if rx_queue:
+                    rx_queue.clear()
+                print(f"[+] Joined Private Invite Room: {code}")
+                if use_cloud:
+                    _send_cloud_join()
+                continue
+            if cmd in ('/accept', '/decline') and pending_invite:
+                accepted = (cmd == '/accept')
+                inv = pending_invite
+                pending_invite = None
+                if use_cloud and active_ws and active_ws.connected:
+                    active_ws.send_text(json.dumps({
+                        "type": "invite_reply", "to": inv.get("from", ""),
+                        "from": MY_FIXED_ID, "accepted": accepted,
+                        "invite_code": inv.get("invite_code", ""),
+                    }))
+                if accepted:
+                    active_invite_code = normalize_invite_code(inv.get("invite_code", ""))
+                    is_private_mode = True
+                    if rx_queue:
+                        rx_queue.clear()
+                    print(f"[+] Accepted invite -> Room {active_invite_code}")
+                    if use_cloud:
+                        _send_cloud_join()
+                else:
+                    print("[*] Declined invite.")
                 continue
 
             if is_transmitting:
-                mute_rx_until = time.time() + HALF_DUPLEX_TAIL
                 is_transmitting = False
-                print(f"-- [MUTED] Listening on Channel {current_channel}... --")
+                print(f"-- [MIC MUTED] Listening on {_room_label()}... --")
             else:
                 is_transmitting = True
                 mode_tag = "Cloud Relay" if use_cloud else "LAN Broadcast"
-                print(f">> [TALKING on CH {current_channel} via {mode_tag}...] Press [ENTER] to mute <<")
+                print(f">> [TX+RX LIVE on {_room_label()} ({mode_tag})] Always listening — [ENTER] to mute mic <<")
     except (KeyboardInterrupt, EOFError):
         pass
     finally:
@@ -258,7 +410,7 @@ def main():
     print("=" * 60)
     print("       Multi-User Group Walkie-Talkie (PC Console)")
     print("=" * 60)
-    print(f"My PC ID: {MY_DEVICE_ID.decode('ascii')} | My IP: {local_ip}")
+    print(f"My Permanent Fixed ID: {MY_FIXED_ID} | My IP: {local_ip}")
 
     print("\nSelect mode:")
     print("  1. LAN Mode (local Wi-Fi, zero-config)")
@@ -270,17 +422,18 @@ def main():
     ch_input = input("Enter Channel [1-6] (Default 1): ").strip()
     current_channel = int(ch_input) if ch_input in ['1', '2', '3', '4', '5', '6'] else 1
 
+    print("[+] Controls: [ENTER] = Talk+Listen Toggle | [1-6] CH | /private /public | /friends /add /invite /code | q Quit")
+
     if use_cloud:
         relay_input = input(f"Enter relay URL (Press Enter for default: {DEFAULT_RELAY_URL}): ").strip()
         relay_url = normalize_relay_url(relay_input) if relay_input else DEFAULT_RELAY_URL
 
         print("-" * 60)
-        print(f"[+] Relay Target: {relay_url} | Channel {current_channel}")
+        print(f"[+] Relay Target: {relay_url} | {_room_label()}")
         print("[+] Render free servers sleep when idle; first wake-up can take ~25-45s.")
-        print("[+] Controls: [ENTER] = Talk/Mute | [1-6]+Enter = Switch CH | [q]+Enter = Quit")
         print("-" * 60)
 
-        out_stream = sd.OutputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE, blocksize=CHUNK_SIZE)
+        out_stream = sd.OutputStream(samplerate=SAMPLE_RATE, channels=CHANNELS, dtype=DTYPE, blocksize=0)
         out_stream.start()
 
         run_cloud_connection(relay_url, out_stream)
@@ -289,6 +442,8 @@ def main():
         try:
             input_command_loop(use_cloud=True)
         finally:
+            if rx_queue:
+                rx_queue.stop()
             if active_ws:
                 active_ws.close()
             out_stream.stop()
@@ -299,8 +454,7 @@ def main():
         extra_peers = [ip.strip() for ip in extra_input.split(',') if ip.strip()]
 
         print("-" * 60)
-        print(f"[+] Connected to Channel {current_channel} (Zero-config LAN broadcast)")
-        print("[+] Controls: [ENTER] = Talk/Mute | [1-6]+Enter = Switch CH | [q]+Enter = Quit")
+        print(f"[+] Connected to {_room_label()} (Zero-config LAN broadcast)")
         print("-" * 60)
 
         threading.Thread(target=receive_loop_lan, daemon=True).start()

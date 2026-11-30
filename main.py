@@ -13,13 +13,19 @@ from walkie_net import (
     DEFAULT_RELAY_URL,
     TX_GAIN,
     RX_GAIN,
-    HALF_DUPLEX_TAIL,
     SimpleWebSocket,
     NoiseGate,
+    AudioPlaybackQueue,
     scale_pcm_bytes,
-    generate_device_id,
     normalize_relay_url,
     get_broadcast_targets,
+)
+from walkie_friends import (
+    FriendsStore,
+    normalize_fixed_id,
+    normalize_invite_code,
+    generate_invite_code,
+    invite_code_to_channel,
 )
 
 try:
@@ -29,10 +35,16 @@ try:
     from kivy.uix.label import Label
     from kivy.uix.widget import Widget
     from kivy.uix.textinput import TextInput
+    from kivy.uix.popup import Popup
+    from kivy.uix.scrollview import ScrollView
     from kivy.graphics import Color, RoundedRectangle, Line, Rectangle
     from kivy.utils import platform
     from kivy.core.window import Window
     from kivy.clock import Clock, mainthread
+    try:
+        from kivy.core.clipboard import Clipboard
+    except Exception:
+        Clipboard = None
     HAS_KIVY = True
 except ImportError:
     HAS_KIVY = False
@@ -63,11 +75,9 @@ if HAS_KIVY:
                         if action == 0:
                             if not self.is_pressed:
                                 self.is_pressed = True
-                                Clock.schedule_once(lambda dt: self.app.on_ptt_press(), 0)
+                                Clock.schedule_once(lambda dt: self.app.toggle_ptt(), 0)
                         elif action == 1:
-                            if self.is_pressed:
-                                self.is_pressed = False
-                                Clock.schedule_once(lambda dt: self.app.on_ptt_release(), 0)
+                            self.is_pressed = False
                         return True
                 except Exception as e:
                     print(f"Volume key event error: {e}")
@@ -376,7 +386,7 @@ if HAS_KIVY:
                     else:
                         import sounddevice as sd
                         self._player = sd.OutputStream(
-                            samplerate=SAMPLE_RATE, channels=1, dtype='int16', blocksize=CHUNK_SIZE
+                            samplerate=SAMPLE_RATE, channels=1, dtype='int16', blocksize=0
                         )
                         self._player.start()
                 except Exception as e:
@@ -396,6 +406,17 @@ if HAS_KIVY:
                     except Exception:
                         pass
                     self._player = None
+
+        def flush(self):
+            """Discard any queued hardware playback audio immediately."""
+            with self._player_lock:
+                if self._player is not None and platform == 'android':
+                    try:
+                        self._player.pause()
+                        self._player.flush()
+                        self._player.play()
+                    except Exception:
+                        pass
 
         def _play_packet(self, packet):
             if not self.running or not packet or len(packet) < 9:
@@ -430,17 +451,31 @@ if HAS_KIVY:
 
     class CloudReceiver(BaseReceiver):
         """Receives audio from the Render WebSocket relay server and plays it."""
+        def __init__(self, device_id, on_speaker_detected, is_rx_muted=None):
+            super().__init__(device_id, on_speaker_detected, is_rx_muted=is_rx_muted)
+            self._rx_queue = AudioPlaybackQueue(max_packets=6, on_packet=self._play_packet)
+
         def start(self, channel):
             self.channel = channel
             self.running = True
             self._start_player()
+            self._rx_queue.start()
 
         def stop(self):
             self.running = False
+            self._rx_queue.stop()
             self._stop_player()
 
+        def flush(self):
+            self._rx_queue.clear()
+            super().flush()
+
         def handle_audio_packet(self, packet):
-            self._play_packet(packet)
+            if not self.running:
+                return
+            if self.is_rx_muted and self.is_rx_muted():
+                return
+            self._rx_queue.push(packet)
 
     class GroupReceiver(BaseReceiver):
         """Listens for LAN UDP broadcast audio packets and plays them."""
@@ -516,16 +551,25 @@ if HAS_KIVY:
     class WalkieTalkieApp(App):
         def build(self):
             self.title = "Retro Walkie-Talkie"
-            self.device_id = generate_device_id()
+            self.friends_store = FriendsStore(app_data_dir=self.user_data_dir)
+            self.fixed_id = self.friends_store.fixed_id
+            self.device_id = self.friends_store.device_id_bytes
             self.current_channel = 1
             self.total_channels = 6
+            self.active_invite_code = ""
+            self.online_friends = set()
             self.is_private_mode = False
             self.is_powered_on = True
             self.volume_steps = [25, 50, 75, 100, 0]
             self.vol_index = 3  # Default 100%
             self.speaker_reset_event = None
             self.is_transmitting = False
-            self.mute_rx_until = 0.0
+            self._space_held = False
+            self._friends_popup = None
+            self._friends_list_box = None
+            self._friends_popup_status = None
+            self._invite_code_input = None
+            self._invite_popup = None
 
             # Network state
             self.net_mode = "lan"
@@ -537,16 +581,15 @@ if HAS_KIVY:
             self.peer_count = 0
             self.ws_client = None
 
-            # Transmitters / Receivers (half-duplex mute while transmitting + tail)
-            rx_muted = lambda: self.is_transmitting or time.time() < self.mute_rx_until
+            # Full-duplex Transmitters / Receivers (always listens even while transmitting)
             self.lan_transmitter = GroupTransmitter(self.device_id, on_error=self._handle_tx_error)
-            self.lan_receiver = GroupReceiver(self.device_id, self.handle_speaker_detected, is_rx_muted=rx_muted)
+            self.lan_receiver = GroupReceiver(self.device_id, self.handle_speaker_detected)
             self.lan_receiver.set_volume(self.volume_steps[self.vol_index])
 
             self.cloud_transmitter = CloudTransmitter(
                 self.device_id, lambda: self.ws_client, on_error=self._handle_tx_error
             )
-            self.cloud_receiver = CloudReceiver(self.device_id, self.handle_speaker_detected, is_rx_muted=rx_muted)
+            self.cloud_receiver = CloudReceiver(self.device_id, self.handle_speaker_detected)
             self.cloud_receiver.set_volume(self.volume_steps[self.vol_index])
 
             # Android Runtime Permissions and Hardware Interceptions
@@ -596,16 +639,17 @@ if HAS_KIVY:
             self.led_label.bind(size=self.led_label.setter('text_size'))
             top_bar.add_widget(self.led_label)
 
-            id_label = Label(
-                text=f"ID: {self.device_id.decode('ascii')}", font_size='12sp',
-                color=(0.6, 0.6, 0.65, 1), halign='right', size_hint_x=0.5
+            id_btn = Button(
+                text=f"ID: {self.fixed_id} [COPY]", font_size='12sp', bold=True,
+                color=(0.75, 0.95, 0.78, 1), background_color=(0.14, 0.16, 0.2, 1),
+                halign='center', size_hint_x=0.52
             )
-            id_label.bind(size=id_label.setter('text_size'))
-            top_bar.add_widget(id_label)
+            id_btn.bind(on_release=lambda *a: self.copy_fixed_id())
+            top_bar.add_widget(id_btn)
             root.add_widget(top_bar)
 
             # 2. Backlit LCD Display Screen
-            self.lcd_box = BoxLayout(orientation='vertical', padding=12, spacing=4, size_hint_y=0.36)
+            self.lcd_box = BoxLayout(orientation='vertical', padding=12, spacing=4, size_hint_y=0.33)
             with self.lcd_box.canvas.before:
                 self.lcd_color = Color(*COLOR_LCD_GREEN)
                 self.lcd_rect = RoundedRectangle(pos=self.lcd_box.pos, size=self.lcd_box.size, radius=[14])
@@ -680,7 +724,7 @@ if HAS_KIVY:
             root.add_widget(self.lcd_box)
 
             # 3. Network Mode Toggle Bar (LAN <-> CLOUD)
-            net_bar = BoxLayout(orientation='horizontal', spacing=8, size_hint_y=0.065)
+            net_bar = BoxLayout(orientation='horizontal', spacing=8, size_hint_y=0.06)
             self.net_mode_btn = Button(
                 text="LAN Mode", font_size='12sp', bold=True,
                 background_color=(0.1, 0.4, 0.15, 1), color=(1, 1, 1, 1),
@@ -701,8 +745,28 @@ if HAS_KIVY:
             net_bar.add_widget(self.relay_input)
             root.add_widget(net_bar)
 
+            # 3b. Friends & Private Invite Room Bar
+            social_bar = BoxLayout(orientation='horizontal', spacing=8, size_hint_y=0.065)
+            self.friends_btn = Button(
+                text="FRIENDS & INVITE (0)", font_size='12sp', bold=True,
+                background_color=(0.16, 0.24, 0.36, 1), color=(1, 1, 1, 1),
+                size_hint_x=0.54
+            )
+            self.friends_btn.bind(on_release=lambda *a: self.open_friends_popup())
+            social_bar.add_widget(self.friends_btn)
+
+            self.room_btn = Button(
+                text="ROOM: PUBLIC CH", font_size='12sp', bold=True,
+                background_color=(0.18, 0.20, 0.25, 1), color=(0.85, 0.95, 0.85, 1),
+                size_hint_x=0.46
+            )
+            self.room_btn.bind(on_release=lambda *a: self._on_room_btn())
+            social_bar.add_widget(self.room_btn)
+            root.add_widget(social_bar)
+            self._update_friends_btn_label()
+
             # 4. Four Round Hardware Controls (+, ▲, ▼, PWR)
-            btn_row = BoxLayout(orientation='horizontal', spacing=15, size_hint_y=0.10)
+            btn_row = BoxLayout(orientation='horizontal', spacing=15, size_hint_y=0.095)
             btn_row.add_widget(Widget(size_hint_x=0.05))
 
             btn_plus = Button(text="+", font_size='22sp', bold=True,
@@ -728,18 +792,17 @@ if HAS_KIVY:
             btn_row.add_widget(Widget(size_hint_x=0.05))
             root.add_widget(btn_row)
 
-            # 5. Large Capsule PTT Button
-            ptt_container = BoxLayout(size_hint_y=0.20, padding=[10, 5, 10, 5])
+            # 5. Large Capsule PTT Button (Tap-to-Toggle Full-Duplex)
+            ptt_container = BoxLayout(size_hint_y=0.195, padding=[10, 5, 10, 5])
             self.ptt_btn = Button(
-                text="( )  HOLD TO TALK  ( )\n[size=12sp](Or Hold Physical Volume-Down Button)[/size]",
+                text="( )  TAP TO TALK & LISTEN  ( )\n[size=12sp](Tap Button or Volume Key — Stays Active Until Tapped)[/size]",
                 markup=True,
                 bold=True,
                 font_size='15sp',
                 background_color=(0.14, 0.15, 0.18, 1),
                 color=(0.9, 0.9, 0.9, 1)
             )
-            self.ptt_btn.bind(on_press=lambda *a: self.on_ptt_press())
-            self.ptt_btn.bind(on_release=lambda *a: self.on_ptt_release())
+            self.ptt_btn.bind(on_press=lambda *a: self.toggle_ptt())
 
             with self.ptt_btn.canvas.before:
                 self.ptt_border_color = Color(*COLOR_LCD_GREEN)
@@ -753,9 +816,10 @@ if HAS_KIVY:
             root.add_widget(ptt_container)
 
             # 6. Realistic Speaker Vents
-            self.grille = SpeakerGrille(size_hint_y=0.095)
+            self.grille = SpeakerGrille(size_hint_y=0.075)
             root.add_widget(self.grille)
 
+            self._presence_tick = 0
             Clock.schedule_interval(self.refresh_telemetry, 4.0)
 
             # Auto-connect to Cloud relay if configured, otherwise start LAN
@@ -820,11 +884,9 @@ if HAS_KIVY:
                         was_empty = len(self._vol_pressed_keys) == 0
                         self._vol_pressed_keys.add(key_code)
                         if was_empty:
-                            self.on_ptt_press()
+                            self.toggle_ptt()
                     elif action == 1:
                         self._vol_pressed_keys.discard(key_code)
-                        if len(self._vol_pressed_keys) == 0:
-                            self.on_ptt_release()
             except Exception as e:
                 print(f"[!] Volume key poll error: {e}")
 
@@ -836,6 +898,9 @@ if HAS_KIVY:
         def refresh_telemetry(self, dt):
             self.battery_label.text = f"BAT {get_actual_battery()}%"
             self.wifi_label.text = get_actual_wifi_bars()
+            self._presence_tick = (self._presence_tick + 1) % 3
+            if self._presence_tick == 0:
+                self._request_presence()
 
         def cycle_volume(self, *args):
             self.vol_index = (self.vol_index + 1) % len(self.volume_steps)
@@ -904,9 +969,11 @@ if HAS_KIVY:
                     self.ws_client = ws
                     self.net_mode = "cloud"
                     self.lan_receiver.stop()
+                    wire_ch = self._wire_channel()
                     if self.is_powered_on:
-                        self.cloud_receiver.start(self.current_channel)
-                    ws.send_text(json.dumps({"type": "join", "channel": self.current_channel}))
+                        self.cloud_receiver.start(wire_ch)
+                    self._send_cloud_join()
+                    self._request_presence()
                     Clock.schedule_once(lambda dt: self._update_cloud_ui(True, ""), 0)
                 else:
                     err = ws.last_error or "Timed out"
@@ -921,16 +988,18 @@ if HAS_KIVY:
                 self.net_mode = "cloud"
                 self.net_mode_btn.text = "CLOUD ON"
                 self.net_mode_btn.background_color = (0.1, 0.28, 0.65, 1)
-                self.lcd_status.text = f"CLOUD Online: CH {self.current_channel}"
+                self.reset_lcd_status(0)
             else:
                 self.net_mode = "lan"
                 self.peer_count = 0
+                self.online_friends.clear()
+                self._update_friends_btn_label()
                 self.net_mode_btn.text = "LAN Mode"
                 self.net_mode_btn.background_color = (0.1, 0.4, 0.15, 1)
                 short_err = err[:26] if err else "No internet"
                 self.lcd_status.text = f"Cloud err: {short_err}"
                 if self.is_powered_on:
-                    self.lan_receiver.start(self.current_channel)
+                    self.lan_receiver.start(self._wire_channel())
                 # Keep retrying silently every 10s if cloud mode was desired (e.g. phone just got signal)
                 if self.want_cloud and not self._stopping:
                     gen = self._connect_gen
@@ -949,11 +1018,13 @@ if HAS_KIVY:
             if to_lan:
                 self.net_mode = "lan"
                 self.peer_count = 0
+                self.online_friends.clear()
+                Clock.schedule_once(lambda dt: self._update_friends_btn_label(), 0)
                 self.net_mode_btn.text = "LAN Mode"
                 self.net_mode_btn.background_color = (0.1, 0.4, 0.15, 1)
                 if self.is_powered_on:
-                    self.lan_receiver.start(self.current_channel)
-                self.lcd_status.text = status_msg or f"LAN Mode: Channel {self.current_channel}"
+                    self.lan_receiver.start(self._wire_channel())
+                self.lcd_status.text = status_msg or f"LAN: {self._current_room_label()}"
 
         def _on_ws_message(self, data, opcode):
             """Handle incoming WebSocket messages from the relay."""
@@ -963,9 +1034,23 @@ if HAS_KIVY:
                 try:
                     msg = json.loads(data.decode('utf-8'))
                     mtype = msg.get("type")
-                    if mtype in ("joined", "peers") and msg.get("channel") == self.current_channel:
-                        count = msg.get("peers", msg.get("count", 1))
-                        Clock.schedule_once(lambda dt, c=count: self._set_peer_count(c), 0)
+                    if mtype in ("joined", "peers"):
+                        if (msg.get("channel") == self._wire_channel()
+                                and msg.get("invite_code", "") == self.active_invite_code):
+                            count = msg.get("peers", msg.get("count", 1))
+                            Clock.schedule_once(lambda dt, c=count: self._set_peer_count(c), 0)
+                    elif mtype == "presence":
+                        online = set(msg.get("online") or [])
+                        Clock.schedule_once(lambda dt, o=online: self._on_presence_update(o), 0)
+                    elif mtype == "invite_incoming":
+                        fid = msg.get("from", "")
+                        code = msg.get("invite_code", "")
+                        ch = msg.get("channel", 0)
+                        Clock.schedule_once(
+                            lambda dt, f=fid, c=code, w=ch: self._show_incoming_invite_popup(f, c, w), 0
+                        )
+                    elif mtype in ("invite_status", "invite_reply"):
+                        Clock.schedule_once(lambda dt, m=msg: self._on_invite_feedback(m), 0)
                     elif mtype == "info":
                         txt = msg.get("message", "")
                         Clock.schedule_once(lambda dt, t=txt: setattr(self.lcd_status, 'text', t), 0)
@@ -976,7 +1061,7 @@ if HAS_KIVY:
         def _set_peer_count(self, count):
             self.peer_count = count
             if self.net_mode == "cloud" and not self.is_transmitting:
-                self.lcd_status.text = f"CLOUD CH {self.current_channel} ({count} online)"
+                self.reset_lcd_status(0)
 
         @mainthread
         def _on_ws_close(self, gen):
@@ -1005,21 +1090,373 @@ if HAS_KIVY:
                 except Exception:
                     pass
 
-        # ─── Channel, Power, PTT Controls ────────────────────────────────────
-        def toggle_mode(self, *args):
-            self.is_private_mode = not self.is_private_mode
-            if self.is_private_mode:
-                self.lcd_color.rgba = COLOR_LCD_ORANGE
-                self.ptt_border_color.rgba = COLOR_LCD_ORANGE
-                self.led_label.color = COLOR_LCD_ORANGE
-                self.mode_btn.text = "Public  [b]PRIVATE[/b]"
-                self.hashtag_label.text = "#MyFamily"
+        # ─── Fixed ID, Friends, Invites, & Isolated Room Routing ──────────────
+        def _wire_channel(self):
+            return compute_wire_channel(
+                self.current_channel, self.is_private_mode, self.active_invite_code
+            )
+
+        def _current_room_label(self):
+            if self.active_invite_code:
+                return f"INV {self.active_invite_code}"
+            prefix = "PVT" if self.is_private_mode else "PUB"
+            return f"{prefix} CH {self.current_channel}"
+
+        def _send_cloud_json(self, payload):
+            if self.ws_client and self.ws_client.connected:
+                self.ws_client.send_text(json.dumps(payload))
+                return True
+            return False
+
+        def _send_cloud_join(self):
+            payload = {
+                "type": "join",
+                "channel": self._wire_channel(),
+                "device_id": self.fixed_id,
+            }
+            if self.active_invite_code:
+                payload["invite_code"] = self.active_invite_code
+            return self._send_cloud_json(payload)
+
+        def _request_presence(self):
+            ids = self.friends_store.friend_ids()
+            if ids and self.net_mode == "cloud":
+                self._send_cloud_json({"type": "presence", "ids": ids})
+
+        def _update_friends_btn_label(self):
+            total = len(self.friends_store.list_friends())
+            online = len(self.online_friends)
+            if total and self.net_mode == "cloud":
+                self.friends_btn.text = f"FRIENDS ({online}/{total} ON)"
             else:
-                self.lcd_color.rgba = COLOR_LCD_GREEN
-                self.ptt_border_color.rgba = COLOR_LCD_GREEN
-                self.led_label.color = COLOR_LCD_GREEN
+                self.friends_btn.text = f"FRIENDS & INVITE ({total})"
+
+        def copy_fixed_id(self):
+            if Clipboard:
+                try:
+                    Clipboard.copy(self.fixed_id)
+                    self.lcd_status.text = f"Copied Fixed ID: {self.fixed_id}"
+                    return
+                except Exception:
+                    pass
+            self.lcd_status.text = f"Your Fixed ID: {self.fixed_id}"
+
+        def _on_presence_update(self, online_ids):
+            self.online_friends = online_ids
+            self._update_friends_btn_label()
+            if self._friends_popup:
+                self._refresh_friends_rows()
+
+        def _on_invite_feedback(self, msg):
+            mtype = msg.get("type")
+            if mtype == "invite_status":
+                who = self.friends_store.display_name(msg.get("to", ""))
+                code = msg.get("invite_code", "")
+                if msg.get("ok"):
+                    status = f"Invited {who} -> Room {code}"
+                elif msg.get("reason") == "offline":
+                    status = f"{who} offline (share code {code})"
+                else:
+                    status = f"Invite failed for {who}"
+            else:
+                who = self.friends_store.display_name(msg.get("from", ""))
+                code = msg.get("invite_code", "")
+                status = f"{who} joined {code}!" if msg.get("accepted") else f"{who} declined invite"
+            self.lcd_status.text = status
+            if self._friends_popup_status:
+                self._friends_popup_status.text = status
+
+        def _on_room_btn(self):
+            if self.active_invite_code:
+                self.leave_invite_room()
+            else:
+                self.open_friends_popup()
+
+        def enter_invite_room(self, code, status_msg=""):
+            clean = normalize_invite_code(code)
+            if not clean:
+                return False
+            self.active_invite_code = clean
+            self.is_private_mode = True
+            self._apply_room_change(status_msg or f"Private Room: {clean}")
+            return True
+
+        def leave_invite_room(self):
+            self.active_invite_code = ""
+            self.is_private_mode = False
+            self._apply_room_change(f"Back to Public CH {self.current_channel}")
+
+        def _restart_tx_if_active(self):
+            if not self.is_transmitting:
+                return
+            wire_ch = self._wire_channel()
+            self.cloud_transmitter.stop()
+            self.lan_transmitter.stop()
+            if self.net_mode == "cloud":
+                self.cloud_transmitter.start(wire_ch)
+            else:
+                self.lan_transmitter.start(wire_ch)
+
+        def _apply_room_change(self, status_msg=""):
+            wire_ch = self._wire_channel()
+            if self.net_mode == "lan":
+                self.lan_receiver.stop()
+                if self.is_powered_on:
+                    self.lan_receiver.start(wire_ch)
+            elif self.net_mode == "cloud":
+                self.cloud_receiver.channel = wire_ch
+                self.cloud_receiver.flush()
+                if self.is_powered_on and not self.cloud_receiver.running:
+                    self.cloud_receiver.start(wire_ch)
+                self._send_cloud_join()
+            self._restart_tx_if_active()
+
+            is_orange = bool(self.is_private_mode or self.active_invite_code)
+            lcd_rgba = COLOR_LCD_ORANGE if is_orange else COLOR_LCD_GREEN
+            self.lcd_color.rgba = lcd_rgba
+            self.ptt_border_color.rgba = lcd_rgba
+            self.led_label.color = lcd_rgba
+            if self.active_invite_code:
+                self.mode_btn.text = "Public  [b]INVITE[/b]"
+                self.channel_title.text = f"INV CODE: {self.active_invite_code}"
+                self.hashtag_label.text = "#InviteRoom"
+                self.room_btn.text = f"EXIT INV: {self.active_invite_code}"
+            elif self.is_private_mode:
+                self.mode_btn.text = "Public  [b]PRIVATE[/b]"
+                self.channel_title.text = f"PVT CH {self.current_channel} / {self.total_channels}"
+                self.hashtag_label.text = "#MyFamily (Isolated)"
+                self.room_btn.text = "ROOM: PRIVATE"
+            else:
                 self.mode_btn.text = "[b]PUBLIC[/b]  Private"
+                self.channel_title.text = f"CH {self.current_channel} / {self.total_channels}"
                 self.hashtag_label.text = "#MainSquad"
+                self.room_btn.text = "ROOM: PUBLIC CH"
+            if status_msg:
+                self.lcd_status.text = status_msg
+            else:
+                self.reset_lcd_status(0)
+
+        def open_friends_popup(self):
+            if self._friends_popup:
+                self._request_presence()
+                self._refresh_friends_rows()
+                return
+            box = BoxLayout(orientation='vertical', spacing=8, padding=8)
+
+            id_row = BoxLayout(size_hint_y=None, height=40, spacing=6)
+            id_row.add_widget(Label(text=f"My Fixed ID: [b]{self.fixed_id}[/b]", markup=True, font_size='14sp'))
+            btn_copy = Button(text="Copy ID", size_hint_x=0.35, background_color=(0.15, 0.35, 0.55, 1))
+            btn_copy.bind(on_release=lambda *a: self.copy_fixed_id())
+            id_row.add_widget(btn_copy)
+            box.add_widget(id_row)
+
+            code_row = BoxLayout(size_hint_y=None, height=42, spacing=6)
+            self._invite_code_input = TextInput(
+                text=self.active_invite_code, hint_text="Invite Code", multiline=False, font_size='13sp'
+            )
+            code_row.add_widget(self._invite_code_input)
+            btn_new = Button(text="New", size_hint_x=0.22, background_color=(0.65, 0.38, 0.05, 1))
+            btn_join = Button(text="Join", size_hint_x=0.22, background_color=(0.1, 0.5, 0.2, 1))
+            btn_pub = Button(text="Public", size_hint_x=0.22, background_color=(0.25, 0.28, 0.35, 1))
+            btn_new.bind(on_release=lambda *a: self._create_new_invite_code())
+            btn_join.bind(on_release=lambda *a: self._join_typed_invite_code())
+            btn_pub.bind(on_release=lambda *a: self._leave_from_popup())
+            code_row.add_widget(btn_new)
+            code_row.add_widget(btn_join)
+            code_row.add_widget(btn_pub)
+            box.add_widget(code_row)
+
+            add_row = BoxLayout(size_hint_y=None, height=42, spacing=6)
+            fid_in = TextInput(hint_text="Friend ID (4ch)", multiline=False, size_hint_x=0.36, font_size='13sp')
+            fname_in = TextInput(hint_text="Name (opt)", multiline=False, size_hint_x=0.34, font_size='13sp')
+            btn_save = Button(text="+Add", size_hint_x=0.15, background_color=(0.15, 0.45, 0.25, 1))
+            btn_inv = Button(text="Invite", size_hint_x=0.15, background_color=(0.1, 0.35, 0.7, 1))
+            btn_save.bind(on_release=lambda *a: self._add_friend_from_inputs(fid_in, fname_in, invite=False))
+            btn_inv.bind(on_release=lambda *a: self._add_friend_from_inputs(fid_in, fname_in, invite=True))
+            add_row.add_widget(fid_in)
+            add_row.add_widget(fname_in)
+            add_row.add_widget(btn_save)
+            add_row.add_widget(btn_inv)
+            box.add_widget(add_row)
+
+            scroll = ScrollView(size_hint_y=1.0)
+            self._friends_list_box = BoxLayout(orientation='vertical', spacing=6, size_hint_y=None)
+            self._friends_list_box.bind(minimum_height=self._friends_list_box.setter('height'))
+            scroll.add_widget(self._friends_list_box)
+            box.add_widget(scroll)
+
+            self._friends_popup_status = Label(
+                text="Invite a friend ID to talk privately", size_hint_y=None, height=28, font_size='12sp'
+            )
+            box.add_widget(self._friends_popup_status)
+
+            btn_close = Button(text="Close", size_hint_y=None, height=42, background_color=(0.3, 0.32, 0.38, 1))
+            box.add_widget(btn_close)
+
+            popup = Popup(title="Friends & Private Invites", content=box, size_hint=(0.94, 0.88))
+            btn_close.bind(on_release=lambda *a: popup.dismiss())
+            popup.bind(on_dismiss=lambda *a: self._clear_friends_popup_refs())
+            self._friends_popup = popup
+            self._refresh_friends_rows()
+            popup.open()
+            self._request_presence()
+
+        def _clear_friends_popup_refs(self):
+            self._friends_popup = None
+            self._friends_list_box = None
+            self._friends_popup_status = None
+            self._invite_code_input = None
+
+        def _refresh_friends_rows(self):
+            if not self._friends_list_box:
+                return
+            self._friends_list_box.clear_widgets()
+            friends = self.friends_store.list_friends()
+            if not friends:
+                self._friends_list_box.add_widget(
+                    Label(text="No saved friends yet. Add a 4-char ID above!", size_hint_y=None, height=40)
+                )
+                return
+            for entry in friends:
+                fid = entry["id"]
+                is_on = fid in self.online_friends
+                tag = "[ON]" if is_on else "[OFF]"
+                row = BoxLayout(size_hint_y=None, height=42, spacing=6)
+                lbl = Label(
+                    text=f"{tag} {entry['name']} ({fid})",
+                    color=(0.35, 1.0, 0.45, 1) if is_on else (0.7, 0.72, 0.76, 1),
+                    halign='left', font_size='13sp', size_hint_x=0.58
+                )
+                lbl.bind(size=lbl.setter('text_size'))
+                b_inv = Button(text="Invite", size_hint_x=0.24, background_color=(0.12, 0.38, 0.72, 1))
+                b_del = Button(text="Del", size_hint_x=0.18, background_color=(0.6, 0.18, 0.18, 1))
+                b_inv.bind(on_release=lambda *a, target=fid: self._send_friend_invite(target))
+                b_del.bind(on_release=lambda *a, target=fid: self._remove_friend(target))
+                row.add_widget(lbl)
+                row.add_widget(b_inv)
+                row.add_widget(b_del)
+                self._friends_list_box.add_widget(row)
+
+        def _create_new_invite_code(self):
+            code = generate_invite_code()
+            if self._invite_code_input:
+                self._invite_code_input.text = code
+            self.enter_invite_room(code, f"Created Private Room: {code}")
+            if Clipboard:
+                try:
+                    Clipboard.copy(code)
+                except Exception:
+                    pass
+            if self._friends_popup_status:
+                self._friends_popup_status.text = f"Joined & copied code: {code}"
+
+        def _join_typed_invite_code(self):
+            raw = self._invite_code_input.text if self._invite_code_input else ""
+            code = normalize_invite_code(raw)
+            if not code:
+                if self._friends_popup_status:
+                    self._friends_popup_status.text = "Code must be 4-12 letters/digits"
+                return
+            if self._invite_code_input:
+                self._invite_code_input.text = code
+            self.enter_invite_room(code, f"Joined Private Room: {code}")
+            if self._friends_popup_status:
+                self._friends_popup_status.text = f"Active Private Room: {code}"
+
+        def _leave_from_popup(self):
+            if self._invite_code_input:
+                self._invite_code_input.text = ""
+            self.leave_invite_room()
+            if self._friends_popup_status:
+                self._friends_popup_status.text = f"Switched back to Public CH {self.current_channel}"
+
+        def _add_friend_from_inputs(self, fid_in, fname_in, invite=False):
+            ok, msg = self.friends_store.add_friend(fid_in.text, fname_in.text)
+            if self._friends_popup_status:
+                self._friends_popup_status.text = msg
+            if ok:
+                fid = normalize_fixed_id(fid_in.text)
+                self._update_friends_btn_label()
+                self._refresh_friends_rows()
+                self._request_presence()
+                if invite and fid:
+                    self._send_friend_invite(fid)
+            elif invite:
+                fid = normalize_fixed_id(fid_in.text)
+                if fid and fid != self.fixed_id:
+                    self._send_friend_invite(fid)
+
+        def _remove_friend(self, fid):
+            self.friends_store.remove_friend(fid)
+            self._update_friends_btn_label()
+            self._refresh_friends_rows()
+
+        def _send_friend_invite(self, target_id):
+            fid = normalize_fixed_id(target_id)
+            if not fid or fid == self.fixed_id:
+                return
+            code = self.active_invite_code or generate_invite_code()
+            if not self.active_invite_code:
+                self.enter_invite_room(code)
+            if self._invite_code_input:
+                self._invite_code_input.text = code
+            sent = self._send_cloud_json({
+                "type": "invite",
+                "to": fid,
+                "from": self.fixed_id,
+                "invite_code": code,
+                "channel": self._wire_channel(),
+            })
+            if not sent:
+                note = f"LAN mode: share code {code} with {fid}"
+                self.lcd_status.text = note
+                if self._friends_popup_status:
+                    self._friends_popup_status.text = note
+
+        def _show_incoming_invite_popup(self, from_id, invite_code, channel):
+            if not invite_code:
+                return
+            if self._invite_popup:
+                self._invite_popup.dismiss()
+            who = self.friends_store.display_name(from_id)
+            box = BoxLayout(orientation='vertical', spacing=10, padding=10)
+            box.add_widget(Label(
+                text=f"{who}\ninvites you to Private Room:\n[b]{invite_code}[/b]",
+                markup=True, halign='center', font_size='15sp'
+            ))
+            btns = BoxLayout(size_hint_y=None, height=46, spacing=10)
+            b_acc = Button(text="ACCEPT & JOIN", background_color=(0.1, 0.65, 0.25, 1), bold=True)
+            b_dec = Button(text="DECLINE", background_color=(0.65, 0.18, 0.18, 1), bold=True)
+
+            def _reply(accepted):
+                self._send_cloud_json({
+                    "type": "invite_reply",
+                    "to": from_id,
+                    "from": self.fixed_id,
+                    "accepted": accepted,
+                    "invite_code": invite_code,
+                })
+                if self._invite_popup:
+                    self._invite_popup.dismiss()
+                if accepted:
+                    self.enter_invite_room(invite_code, f"Joined {who}: {invite_code}")
+
+            b_acc.bind(on_release=lambda *a: _reply(True))
+            b_dec.bind(on_release=lambda *a: _reply(False))
+            btns.add_widget(b_acc)
+            btns.add_widget(b_dec)
+            box.add_widget(btns)
+
+            popup = Popup(title="Private Channel Invite", content=box, size_hint=(0.88, 0.40), auto_dismiss=False)
+            popup.bind(on_dismiss=lambda *a: setattr(self, '_invite_popup', None))
+            self._invite_popup = popup
+            popup.open()
+
+        # ─── Channel, Power, Full-Duplex Tap-Toggle PTT Controls ──────────────
+        def toggle_mode(self, *args):
+            self.active_invite_code = ""
+            self.is_private_mode = not self.is_private_mode
+            self._apply_room_change()
 
         def channel_up(self, *args):
             nxt = self.current_channel + 1 if self.current_channel < self.total_channels else 1
@@ -1030,27 +1467,18 @@ if HAS_KIVY:
             self.switch_channel(nxt)
 
         def switch_channel(self, new_channel):
+            self.active_invite_code = ""
             self.current_channel = new_channel
-            if self.net_mode == "lan":
-                self.lan_receiver.stop()
-                if self.is_powered_on:
-                    self.lan_receiver.start(self.current_channel)
-            elif self.net_mode == "cloud":
-                self.cloud_receiver.channel = self.current_channel
-                if self.is_powered_on and not self.cloud_receiver.running:
-                    self.cloud_receiver.start(self.current_channel)
-                if self.ws_client and self.ws_client.connected:
-                    self.ws_client.send_text(json.dumps({"type": "join", "channel": self.current_channel}))
-            self.channel_title.text = f"CH {self.current_channel} / {self.total_channels}"
-            self.lcd_status.text = f"Connected to Channel {self.current_channel}"
+            self._apply_room_change(f"Connected to {'Private' if self.is_private_mode else 'Public'} CH {new_channel}")
 
         def toggle_power(self, *args):
             self.is_powered_on = not self.is_powered_on
+            wire_ch = self._wire_channel()
             if self.is_powered_on:
                 if self.net_mode == "lan":
-                    self.lan_receiver.start(self.current_channel)
+                    self.lan_receiver.start(wire_ch)
                 elif self.net_mode == "cloud":
-                    self.cloud_receiver.start(self.current_channel)
+                    self.cloud_receiver.start(wire_ch)
                 self.reset_lcd_status(0)
                 self.led_label.text = "* ON AIR"
             else:
@@ -1061,45 +1489,57 @@ if HAS_KIVY:
                 self.led_label.text = "o OFF"
 
         def on_desktop_key_down(self, window, keycode, scancode, codepoint, modifiers):
-            if keycode == 32 and not self.relay_input.focus:
-                self.on_ptt_press()
+            if keycode == 32 and not self.relay_input.focus and not self._friends_popup and not self._invite_popup:
+                if not self._space_held:
+                    self._space_held = True
+                    self.toggle_ptt()
                 return True
             return False
 
         def on_desktop_key_up(self, window, keycode, scancode):
-            if keycode == 32 and self.is_transmitting:
-                self.on_ptt_release()
+            if keycode == 32:
+                self._space_held = False
                 return True
             return False
+
+        def toggle_ptt(self):
+            if not self.is_powered_on:
+                return
+            if self.is_transmitting:
+                self.on_ptt_release()
+            else:
+                self.on_ptt_press()
 
         def on_ptt_press(self):
             if not self.is_powered_on or self.is_transmitting:
                 return
             self.is_transmitting = True
-            self.ptt_btn.background_color = (0.0, 0.7, 0.2, 1) if not self.is_private_mode else (0.85, 0.45, 0.0, 1)
-            self.ptt_btn.text = ">> TRANSMITTING <<\n[size=12sp]Voice streaming to channel...[/size]"
+            is_orange = bool(self.is_private_mode or self.active_invite_code)
+            self.ptt_btn.background_color = (0.0, 0.7, 0.2, 1) if not is_orange else (0.85, 0.45, 0.0, 1)
+            self.ptt_btn.text = ">> LIVE TX + RX ACTIVE <<\n[size=12sp]Talking & listening — Tap again to mute mic[/size]"
 
+            wire_ch = self._wire_channel()
+            self.lcd_status.text = f">> TX+RX LIVE: {self._current_room_label()} <<"
             if self.net_mode == "cloud":
-                self.lcd_status.text = f">> TX: Cloud CH {self.current_channel} <<"
-                self.cloud_transmitter.start(self.current_channel)
+                self.cloud_transmitter.start(wire_ch)
             else:
-                self.lcd_status.text = f">> TX: LAN CH {self.current_channel} <<"
-                self.lan_transmitter.start(self.current_channel)
+                self.lan_transmitter.start(wire_ch)
 
         def on_ptt_release(self):
             if not self.is_transmitting:
                 return
-            self.mute_rx_until = time.time() + HALF_DUPLEX_TAIL
             self.is_transmitting = False
             self.cloud_transmitter.stop()
             self.lan_transmitter.stop()
             self.ptt_btn.background_color = (0.14, 0.15, 0.18, 1)
-            self.ptt_btn.text = "( )  HOLD TO TALK  ( )\n[size=12sp](Or Hold Physical Volume-Down Button)[/size]"
+            self.ptt_btn.text = "( )  TAP TO TALK & LISTEN  ( )\n[size=12sp](Tap Button or Volume Key — Stays Active Until Tapped)[/size]"
             self.reset_lcd_status(0)
 
         @mainthread
         def handle_speaker_detected(self, sender_id):
-            self.lcd_status.text = f"RX: User-{sender_id} is talking!"
+            who = self.friends_store.display_name(sender_id)
+            prefix = "TX+RX" if self.is_transmitting else "RX"
+            self.lcd_status.text = f"{prefix}: {who} talking!"
             if self.speaker_reset_event:
                 self.speaker_reset_event.cancel()
             self.speaker_reset_event = Clock.schedule_once(self.reset_lcd_status, 1.8)
@@ -1107,10 +1547,12 @@ if HAS_KIVY:
         def reset_lcd_status(self, dt):
             if not self.is_powered_on:
                 self.lcd_status.text = "Muted / Standby"
+            elif self.is_transmitting:
+                self.lcd_status.text = f">> TX+RX LIVE: {self._current_room_label()} <<"
             elif self.net_mode == "cloud":
-                self.lcd_status.text = f"CLOUD CH {self.current_channel} ({self.peer_count} online)"
+                self.lcd_status.text = f"CLOUD {self._current_room_label()} ({self.peer_count} online)"
             else:
-                self.lcd_status.text = f"LAN CH {self.current_channel} (Local Wi-Fi)"
+                self.lcd_status.text = f"LAN {self._current_room_label()} (Local Wi-Fi)"
 
         def on_pause(self):
             # Release PTT and restore normal OS volume buttons while app is backgrounded
