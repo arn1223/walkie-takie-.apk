@@ -22,7 +22,7 @@ log = logging.getLogger("relay")
 
 # channel (int) -> set of connected websocket clients
 channels: dict[int, set] = defaultdict(set)
-# websocket -> set of channels the client is on
+# websocket -> active channel(s) the client is on
 client_channels: dict = {}
 
 MAGIC = b"WALK"
@@ -51,6 +51,30 @@ except ImportError:
     IS_MODERN_WS = False
 
 
+async def broadcast_peer_count(channel: int):
+    """Notify clients on a channel how many clients are currently online there."""
+    peers = list(channels.get(channel, ()))
+    if not peers:
+        return
+    msg = json.dumps({"type": "peers", "channel": channel, "count": len(peers)})
+    await asyncio.gather(
+        *(peer.send(msg) for peer in peers),
+        return_exceptions=True,
+    )
+
+
+async def leave_other_channels(ws, keep_channel: int):
+    """Remove client from any previously joined channels other than keep_channel."""
+    old_channels = [ch for ch in list(client_channels.get(ws, ())) if ch != keep_channel]
+    for ch in old_channels:
+        channels[ch].discard(ws)
+        client_channels[ws].discard(ch)
+        if not channels[ch]:
+            channels.pop(ch, None)
+        else:
+            await broadcast_peer_count(ch)
+
+
 async def handler(ws):
     """Handle a single WebSocket client connection."""
     client_channels[ws] = set()
@@ -66,11 +90,14 @@ async def handler(ws):
     except Exception as e:
         log.debug("Client loop exception: %s", e)
     finally:
-        # Clean up: remove client from all channels
-        for ch in client_channels.pop(ws, set()):
+        # Clean up: remove client from all channels and notify remaining peers
+        left_channels = list(client_channels.pop(ws, set()))
+        for ch in left_channels:
             channels[ch].discard(ws)
             if not channels[ch]:
                 channels.pop(ch, None)
+            else:
+                await broadcast_peer_count(ch)
         log.info("Client disconnected: %s", remote)
 
 
@@ -79,15 +106,16 @@ async def handle_audio(sender, data: bytes):
     if len(data) < HEADER_LEN:
         return
 
-    magic = data[:4]
-    if magic != MAGIC:
+    if data[:4] != MAGIC:
         return
 
     channel = data[8]
 
-    # Auto-join the channel on first audio send
+    # Auto-join the channel on first audio send if not already on it
     if channel not in client_channels.get(sender, set()):
+        await leave_other_channels(sender, channel)
         join_channel(sender, channel)
+        await broadcast_peer_count(channel)
 
     # Forward to everyone else on this channel
     peers = [c for c in channels[channel] if c is not sender]
@@ -108,13 +136,18 @@ async def handle_text(ws, text: str):
     if msg.get("type") == "join":
         ch = msg.get("channel")
         if isinstance(ch, int) and 0 <= ch <= 255:
+            await leave_other_channels(ws, ch)
+            already = ch in client_channels.get(ws, set())
             join_channel(ws, ch)
+            count = len(channels[ch])
             try:
-                await ws.send(json.dumps({"type": "joined", "channel": ch}))
+                await ws.send(json.dumps({"type": "joined", "channel": ch, "peers": count}))
             except Exception:
                 pass
+            if not already:
+                await broadcast_peer_count(ch)
             remote = getattr(ws, "remote_address", "client")
-            log.info("Client %s joined channel %d via JSON", remote, ch)
+            log.info("Client %s joined channel %d via JSON (%d peers)", remote, ch, count)
 
 
 def join_channel(ws, channel: int):
@@ -135,8 +168,8 @@ async def main():
             "0.0.0.0",
             port,
             process_request=health_check,
-            ping_interval=30,
-            ping_timeout=10,
+            ping_interval=25,
+            ping_timeout=20,
             max_size=2**16,
         )
         await server.serve_forever()
@@ -146,8 +179,8 @@ async def main():
             "0.0.0.0",
             port,
             process_request=health_check,
-            ping_interval=30,
-            ping_timeout=10,
+            ping_interval=25,
+            ping_timeout=20,
             max_size=2**16,
         ):
             await asyncio.Future()
