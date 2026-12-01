@@ -715,6 +715,7 @@ if HAS_KIVY:
             self._friends_popup = None
             self._friends_list_box = None
             self._friends_popup_status = None
+            self._pending_friend_names = {}
             self._invite_code_input = None
             self._invite_popup = None
             self.chat_history = []
@@ -1380,6 +1381,12 @@ if HAS_KIVY:
                         )
                     elif mtype in ("invite_status", "invite_reply"):
                         Clock.schedule_once(lambda dt, m=msg: self._on_invite_feedback(m), 0)
+                    elif mtype == "friend_request":
+                        fid = msg.get("from", "")
+                        seq = msg.get("seq")
+                        Clock.schedule_once(lambda dt, f=fid, s=seq: self._show_friend_request_popup(f, seq=s), 0)
+                    elif mtype in ("friend_status", "friend_reply"):
+                        Clock.schedule_once(lambda dt, m=msg: self._on_friend_feedback(m), 0)
                     elif mtype == "chat":
                         is_dm = bool(msg.get("dm"))
                         if is_dm or (
@@ -1796,6 +1803,8 @@ if HAS_KIVY:
                     status = f"Queued invite for {who} -> {code}"
                 elif msg.get("ok"):
                     status = f"Invited {who} -> Room {code}"
+                elif msg.get("reason") == "not_found":
+                    status = f"User {msg.get('to', '')} does not exist!"
                 elif msg.get("reason") == "offline":
                     status = f"{who} offline (share code {code})"
                 else:
@@ -1981,6 +1990,7 @@ if HAS_KIVY:
             self._friends_popup = None
             self._friends_list_box = None
             self._friends_popup_status = None
+            self._pending_friend_names = {}
             self._invite_code_input = None
 
         def open_my_qr_popup(self):
@@ -2490,19 +2500,101 @@ if HAS_KIVY:
             if self._friends_popup_status:
                 self._friends_popup_status.text = f"Switched back to Public CH {self.current_channel}"
 
+        def _on_friend_feedback(self, msg):
+            mtype = msg.get("type")
+            if mtype == "friend_status":
+                to_id = msg.get("to", "")
+                if msg.get("ok") and msg.get("queued"):
+                    status = f"Friend request queued for {to_id}"
+                elif msg.get("ok"):
+                    status = f"Friend request sent to {to_id}!"
+                elif msg.get("reason") == "not_found":
+                    status = f"User {to_id} does not exist!"
+                else:
+                    status = f"Invalid friend ID {to_id}"
+            else:
+                from_id = msg.get("from", "")
+                if msg.get("accepted"):
+                    nick = self._pending_friend_names.pop(from_id, "")
+                    self.friends_store.add_friend(from_id, nick)
+                    self._update_friends_btn_label()
+                    self._refresh_friends_rows()
+                    self._request_presence()
+                    who = self.friends_store.display_name(from_id)
+                    status = f"You and {who} are now friends!"
+                else:
+                    self._pending_friend_names.pop(from_id, None)
+                    status = f"User {from_id} declined friend request"
+            self.lcd_status.text = status
+            if self._friends_popup_status:
+                self._friends_popup_status.text = status
+
+        def _show_friend_request_popup(self, from_id, seq=None):
+            fid = normalize_fixed_id(from_id)
+            if not fid or fid == self.fixed_id:
+                return
+            if self._should_notify_seq(seq):
+                _send_android_notification("Friend Request", f"User {fid}: Will you be my friend?")
+            box = BoxLayout(orientation='vertical', spacing=dp(12), padding=dp(12))
+            box.add_widget(Label(
+                text=f"User [b]{fid}[/b]\nWill you be my friend?",
+                markup=True, halign='center', font_size='15sp'
+            ))
+            btns = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(10))
+            b_yes = Button(text="YES", background_color=(0.1, 0.65, 0.25, 1), bold=True)
+            b_no = Button(text="NO", background_color=(0.65, 0.18, 0.18, 1), bold=True)
+            popup = Popup(title="Friend Request", content=box, size_hint=(0.86, 0.36), auto_dismiss=False)
+
+            def _reply(accepted):
+                if accepted:
+                    self.friends_store.add_friend(fid, "")
+                    self._update_friends_btn_label()
+                    self._refresh_friends_rows()
+                    self._request_presence()
+                    self.lcd_status.text = f"Added friend {fid}!"
+                self._send_cloud_json({
+                    "type": "friend_reply",
+                    "to": fid,
+                    "from": self.fixed_id,
+                    "accepted": accepted,
+                })
+                popup.dismiss()
+
+            b_yes.bind(on_release=lambda *a: _reply(True))
+            b_no.bind(on_release=lambda *a: _reply(False))
+            btns.add_widget(b_yes)
+            btns.add_widget(b_no)
+            box.add_widget(btns)
+            popup.open()
+
         def _add_friend_from_inputs(self, fid_in, fname_in, invite=False):
+            fid = normalize_fixed_id(fid_in.text)
+            if not fid:
+                if self._friends_popup_status:
+                    self._friends_popup_status.text = "Enter a valid 4-char ID (e.g. K7M2)"
+                return
+            if fid == self.fixed_id:
+                if self._friends_popup_status:
+                    self._friends_popup_status.text = "Cannot add your own Fixed ID"
+                return
+            if self.net_mode == "cloud" and not self.friends_store.is_friend(fid) and not invite:
+                nick = fname_in.text.strip()
+                if nick:
+                    self._pending_friend_names[fid] = nick
+                self._send_cloud_json({"type": "friend_request", "to": fid, "from": self.fixed_id})
+                if self._friends_popup_status:
+                    self._friends_popup_status.text = f"Sending friend request to {fid}..."
+                return
             ok, msg = self.friends_store.add_friend(fid_in.text, fname_in.text)
             if self._friends_popup_status:
                 self._friends_popup_status.text = msg
             if ok:
-                fid = normalize_fixed_id(fid_in.text)
                 self._update_friends_btn_label()
                 self._refresh_friends_rows()
                 self._request_presence()
                 if invite and fid:
                     self._send_friend_invite(fid)
             elif invite:
-                fid = normalize_fixed_id(fid_in.text)
                 if fid and fid != self.fixed_id:
                     self._send_friend_invite(fid)
 

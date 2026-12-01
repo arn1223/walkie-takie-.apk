@@ -100,6 +100,7 @@ class DesktopWalkieGUI:
         self._friends_win = None
         self._friends_rows_frame = None
         self._friends_status_lbl = None
+        self._pending_friend_names = {}
         self._code_var = None
         self._invite_win = None
         self._qr_win = None
@@ -677,6 +678,11 @@ class DesktopWalkieGUI:
                     self._post_ui(lambda f=fid, c=code, w=ch: self._show_incoming_invite_window(f, c, w))
                 elif mtype in ("invite_status", "invite_reply"):
                     self._post_ui(lambda m=msg: self._on_invite_feedback(m))
+                elif mtype == "friend_request":
+                    fid = msg.get("from", "")
+                    self._post_ui(lambda f=fid: self._show_friend_request_window(f))
+                elif mtype in ("friend_status", "friend_reply"):
+                    self._post_ui(lambda m=msg: self._on_friend_feedback(m))
                 elif mtype == "chat":
                     is_dm = bool(msg.get("dm"))
                     if is_dm or (
@@ -869,13 +875,20 @@ class DesktopWalkieGUI:
     def _ring_pc_alert(self, title=None, body=None):
         if title:
             send_windows_notification(title, body or "")
-        try:
-            if winsound:
-                winsound.MessageBeep(winsound.MB_ICONASTERISK)
-            else:
-                self.root.bell()
-        except Exception:
-            pass
+        def _play_ring():
+            try:
+                if winsound:
+                    for freq, dur in ((880, 140), (1046, 140), (880, 180)):
+                        winsound.Beep(freq, dur)
+                else:
+                    self._post_ui(self.root.bell)
+            except Exception:
+                try:
+                    if winsound:
+                        winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                except Exception:
+                    pass
+        threading.Thread(target=_play_ring, daemon=True).start()
 
     def _append_chat_entry(self, entry, incoming=False):
         self.chat_history.append(entry)
@@ -1051,6 +1064,8 @@ class DesktopWalkieGUI:
                 status = f"Queued invite for {who} -> {code}"
             elif msg.get("ok"):
                 status = f"Invited {who} -> Room {code}"
+            elif msg.get("reason") == "not_found":
+                status = f"User {msg.get('to', '')} does not exist!"
             elif msg.get("reason") == "offline":
                 status = f"{who} offline (share code {code})"
             else:
@@ -1603,11 +1618,100 @@ class DesktopWalkieGUI:
         if self._friends_status_lbl and self._friends_status_lbl.winfo_exists():
             self._friends_status_lbl.configure(text=f"Switched back to Public CH {self.current_channel}")
 
+    def _on_friend_feedback(self, msg):
+        mtype = msg.get("type")
+        if mtype == "friend_status":
+            to_id = msg.get("to", "")
+            if msg.get("ok") and msg.get("queued"):
+                status = f"Friend request queued for {to_id}"
+            elif msg.get("ok"):
+                status = f"Friend request sent to {to_id}!"
+            elif msg.get("reason") == "not_found":
+                status = f"User {to_id} does not exist!"
+            else:
+                status = f"Invalid friend ID {to_id}"
+        else:
+            from_id = msg.get("from", "")
+            if msg.get("accepted"):
+                nick = self._pending_friend_names.pop(from_id, "")
+                self.friends_store.add_friend(from_id, nick)
+                self._update_friends_btn_label()
+                self._refresh_friends_rows()
+                self._request_presence()
+                who = self.friends_store.display_name(from_id)
+                status = f"You and {who} are now friends!"
+            else:
+                self._pending_friend_names.pop(from_id, None)
+                status = f"User {from_id} declined friend request"
+        self.lcd_status.configure(text=status)
+        if self._friends_status_lbl and self._friends_status_lbl.winfo_exists():
+            self._friends_status_lbl.configure(text=status)
+
+    def _show_friend_request_window(self, from_id):
+        fid = normalize_fixed_id(from_id)
+        if not fid or fid == self.fixed_id:
+            return
+        self._ring_pc_alert("Friend Request", f"User {fid}: Will you be my friend?")
+        win = tk.Toplevel(self.root)
+        win.title("Friend Request")
+        win.geometry("320x170")
+        win.configure(bg=COLOR_BG)
+        win.transient(self.root)
+        win.lift()
+        tk.Label(
+            win, text=f"User {fid}\nWill you be my friend?",
+            fg="#FFFFFF", bg=COLOR_BG, font=("Consolas", 11, "bold"), pady=18
+        ).pack(fill=tk.X, padx=14)
+        btns = tk.Frame(win, bg=COLOR_BG)
+        btns.pack(fill=tk.X, padx=16, pady=10)
+
+        def _reply(accepted):
+            if accepted:
+                self.friends_store.add_friend(fid, "")
+                self._update_friends_btn_label()
+                self._refresh_friends_rows()
+                self._request_presence()
+                self.lcd_status.configure(text=f"Added friend {fid}!")
+            self._send_cloud_json({
+                "type": "friend_reply",
+                "to": fid,
+                "from": self.fixed_id,
+                "accepted": accepted,
+            })
+            win.destroy()
+
+        tk.Button(
+            btns, text="YES", bg="#199E3D", fg="#FFFFFF", bd=0, pady=10,
+            font=("Consolas", 10, "bold"), command=lambda: _reply(True)
+        ).pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 6))
+        tk.Button(
+            btns, text="NO", bg="#A32C2C", fg="#FFFFFF", bd=0, pady=10,
+            font=("Consolas", 10, "bold"), command=lambda: _reply(False)
+        ).pack(side=tk.LEFT, expand=True, fill=tk.X)
+
     def _add_friend_from_entries(self, fid_var, name_var, invite=False):
+        fid = normalize_fixed_id(fid_var.get())
+        if not fid:
+            msg = "Enter a valid 4-char ID (e.g. K7M2)"
+            if self._friends_status_lbl and self._friends_status_lbl.winfo_exists():
+                self._friends_status_lbl.configure(text=msg)
+            return
+        if fid == self.fixed_id:
+            msg = "Cannot add your own Fixed ID"
+            if self._friends_status_lbl and self._friends_status_lbl.winfo_exists():
+                self._friends_status_lbl.configure(text=msg)
+            return
+        if self.net_mode == "cloud" and not self.friends_store.is_friend(fid) and not invite:
+            nick = name_var.get().strip()
+            if nick:
+                self._pending_friend_names[fid] = nick
+            self._send_cloud_json({"type": "friend_request", "to": fid, "from": self.fixed_id})
+            if self._friends_status_lbl and self._friends_status_lbl.winfo_exists():
+                self._friends_status_lbl.configure(text=f"Sending friend request to {fid}...")
+            return
         ok, msg = self.friends_store.add_friend(fid_var.get(), name_var.get())
         if self._friends_status_lbl and self._friends_status_lbl.winfo_exists():
             self._friends_status_lbl.configure(text=msg)
-        fid = normalize_fixed_id(fid_var.get())
         if ok:
             self._update_friends_btn_label()
             self._refresh_friends_rows()

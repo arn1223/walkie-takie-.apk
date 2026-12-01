@@ -25,6 +25,11 @@ def format_inbox_notification(ev: dict, friend_names: dict[str, str] | None = No
     who = f"{names[from_id]} ({from_id})" if from_id in names else f"User-{from_id}"
     mtype = ev.get("type")
 
+    if mtype == "friend_request":
+        return (
+            f"Friend Request from {who}",
+            "Will you be my friend? Tap to open Walkie-Talkie & accept!",
+        )
     if mtype == "invite_incoming":
         code = str(ev.get("invite_code", "")).strip()
         if not code:

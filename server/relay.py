@@ -50,6 +50,7 @@ INBOX_PATH = os.environ.get(
 )
 pending_inbox: dict[str, deque[dict]] = defaultdict(lambda: deque(maxlen=INBOX_MAX_PER_USER))
 inbox_events: dict[str, asyncio.Event] = defaultdict(asyncio.Event)
+known_device_ids: set[str] = set()
 _inbox_seq = 0
 
 
@@ -148,6 +149,7 @@ def _save_inbox():
             os.makedirs(parent, exist_ok=True)
         payload = {
             "seq": _inbox_seq,
+            "known_ids": sorted(known_device_ids),
             "inbox": {k: list(v) for k, v in pending_inbox.items() if v},
         }
         tmp = f"{INBOX_PATH}.tmp"
@@ -168,6 +170,10 @@ def _load_inbox():
         if not isinstance(data, dict):
             return
         _inbox_seq = max(_inbox_seq, int(data.get("seq", 0) or 0))
+        for raw_kid in data.get("known_ids") or []:
+            kid = _clean_device_id(raw_kid)
+            if kid:
+                known_device_ids.add(kid)
         now = time.time()
         raw_inbox = data.get("inbox") or {}
         if isinstance(raw_inbox, dict):
@@ -390,6 +396,9 @@ async def register_device_id(ws, raw_id, raw_session=None) -> str:
     ws_to_id[ws] = dev_id
     id_to_ws[dev_id] = ws
     id_to_sockets[dev_id].add(ws)
+    if dev_id not in known_device_ids:
+        known_device_ids.add(dev_id)
+        _save_inbox()
 
     for old_ws in existing:
         if sess_id and ws_to_session.get(old_ws) == sess_id:
@@ -598,6 +607,9 @@ async def handle_text(ws, text: str):
         }
         target_ws = get_active_ws(to_id)
         if target_ws is None:
+            if to_id not in known_device_ids:
+                enqueue_peer(ws, json.dumps({"type": "invite_status", "to": to_id, "ok": False, "reason": "not_found"}))
+                return
             queue_offline_event(to_id, invite_ev, dedup_key=f"inv:{from_id}:{invite_code}")
             enqueue_peer(ws, json.dumps({
                 "type": "invite_status",
@@ -614,6 +626,39 @@ async def handle_text(ws, text: str):
             "ok": True,
             "invite_code": invite_code,
         }))
+        return
+
+    if mtype == "friend_request":
+        to_id = _clean_device_id(msg.get("to"))
+        from_id = ws_to_id.get(ws) or _clean_device_id(msg.get("from"))
+        if not to_id or to_id == from_id:
+            enqueue_peer(ws, json.dumps({"type": "friend_status", "to": to_id, "ok": False, "reason": "invalid"}))
+            return
+        target_ws = get_active_ws(to_id)
+        if target_ws is None and to_id not in known_device_ids:
+            enqueue_peer(ws, json.dumps({"type": "friend_status", "to": to_id, "ok": False, "reason": "not_found"}))
+            return
+        req_ev = {"type": "friend_request", "from": from_id or "????"}
+        if target_ws is None:
+            queue_offline_event(to_id, req_ev, dedup_key=f"freq:{from_id}")
+            enqueue_peer(ws, json.dumps({"type": "friend_status", "to": to_id, "ok": True, "queued": True}))
+            return
+        enqueue_peer(target_ws, json.dumps(req_ev))
+        enqueue_peer(ws, json.dumps({"type": "friend_status", "to": to_id, "ok": True}))
+        return
+
+    if mtype == "friend_reply":
+        to_id = _clean_device_id(msg.get("to"))
+        from_id = ws_to_id.get(ws) or _clean_device_id(msg.get("from"))
+        accepted = bool(msg.get("accepted"))
+        if not to_id:
+            return
+        rep_ev = {"type": "friend_reply", "from": from_id or "????", "accepted": accepted}
+        target_ws = get_active_ws(to_id)
+        if target_ws is not None:
+            enqueue_peer(target_ws, json.dumps(rep_ev))
+        elif accepted and to_id in known_device_ids:
+            queue_offline_event(to_id, rep_ev, dedup_key=f"frep:{from_id}")
         return
 
     if mtype == "invite_reply":

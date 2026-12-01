@@ -413,7 +413,7 @@ def send_windows_notification(title: str, body: str) -> bool:
         f'<text>{safe_body}</text>'
         '<text placement="attribution">Retro Walkie-Talkie</text>'
         '</binding></visual>'
-        '<audio src="ms-winsoundevent:Notification.IM"/>'
+        '<audio src="ms-winsoundevent:Notification.Looping.Call"/>'
         '</toast>'
     ).replace("'@", "' @")
 
@@ -486,21 +486,24 @@ def send_android_notification(
             return False
 
         sdk = BuildVersion.SDK_INT
-        channel_id = "walkie_tags_ch"
-        sound_uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        channel_id = "walkie_ring_ch"
+        sound_uri = (
+            RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            or RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        )
         if sdk >= 26:
             NotificationChannel = autoclass("android.app.NotificationChannel")
             AudioAttributesBuilder = autoclass("android.media.AudioAttributes$Builder")
             AudioAttributes = autoclass("android.media.AudioAttributes")
             ch = NotificationChannel(
                 JString(channel_id),
-                JString("Walkie Tags & Invites"),
+                JString("Walkie Ring & Invites"),
                 NotificationManager.IMPORTANCE_HIGH,
             )
             ch.enableVibration(True)
             attrs = (
                 AudioAttributesBuilder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build()
             )
