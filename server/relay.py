@@ -10,7 +10,10 @@ JSON join message:      {"type": "join", "channel": <int>}
 import asyncio
 import json
 import os
+import time
 import logging
+import tempfile
+import urllib.parse
 from http import HTTPStatus
 from collections import defaultdict, deque
 
@@ -39,6 +42,15 @@ client_watch_ids: dict[object, set[str]] = {}
 MAGIC = b"WALK"
 HEADER_LEN = 4 + 4 + 1  # magic(4) + device_id(4) + channel(1)
 AUDIO_QUEUE_MAX = 12
+INBOX_MAX_PER_USER = 50
+INBOX_TTL_SECONDS = 86400
+INBOX_PATH = os.environ.get(
+    "WALKIE_INBOX_PATH",
+    os.path.join(tempfile.gettempdir(), "walkie_relay_inbox.json"),
+)
+pending_inbox: dict[str, deque[dict]] = defaultdict(lambda: deque(maxlen=INBOX_MAX_PER_USER))
+inbox_events: dict[str, asyncio.Event] = defaultdict(asyncio.Event)
+_inbox_seq = 0
 
 
 class PeerSendQueue:
@@ -102,14 +114,164 @@ async def _client_sender(ws, queue: PeerSendQueue):
     finally:
         queue.close()
 
+def _next_inbox_seq() -> int:
+    global _inbox_seq
+    _inbox_seq += 1
+    return _inbox_seq
+
+
+def _clean_inbox_event(ev: dict) -> dict:
+    return {k: v for k, v in ev.items() if k != "_dedup"}
+
+
+def _prune_inbox_for(dev_id: str, now: float | None = None) -> bool:
+    q = pending_inbox.get(dev_id)
+    if not q:
+        return False
+    ts_now = time.time() if now is None else now
+    cutoff = ts_now - INBOX_TTL_SECONDS
+    before = len(q)
+    kept = deque((ev for ev in q if float(ev.get("ts", 0)) >= cutoff), maxlen=INBOX_MAX_PER_USER)
+    if kept:
+        pending_inbox[dev_id] = kept
+    else:
+        pending_inbox.pop(dev_id, None)
+    return len(kept) != before
+
+
+def _save_inbox():
+    if not INBOX_PATH:
+        return
+    try:
+        parent = os.path.dirname(os.path.abspath(INBOX_PATH))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        payload = {
+            "seq": _inbox_seq,
+            "inbox": {k: list(v) for k, v in pending_inbox.items() if v},
+        }
+        tmp = f"{INBOX_PATH}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        os.replace(tmp, INBOX_PATH)
+    except Exception:
+        pass
+
+
+def _load_inbox():
+    global _inbox_seq
+    if not INBOX_PATH or not os.path.isfile(INBOX_PATH):
+        return
+    try:
+        with open(INBOX_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if not isinstance(data, dict):
+            return
+        _inbox_seq = max(_inbox_seq, int(data.get("seq", 0) or 0))
+        now = time.time()
+        raw_inbox = data.get("inbox") or {}
+        if isinstance(raw_inbox, dict):
+            for dev_id, items in raw_inbox.items():
+                clean_id = _clean_device_id(dev_id)
+                if not clean_id or not isinstance(items, list):
+                    continue
+                for ev in items[-INBOX_MAX_PER_USER:]:
+                    if isinstance(ev, dict) and float(ev.get("ts", 0)) >= (now - INBOX_TTL_SECONDS):
+                        seq = int(ev.get("seq", 0) or 0)
+                        _inbox_seq = max(_inbox_seq, seq)
+                        pending_inbox[clean_id].append(ev)
+    except Exception:
+        pass
+
+
+def queue_offline_event(to_id: str, event: dict, dedup_key: str = "") -> dict:
+    """Queue an invite, @tag, or DM for an offline Fixed ID and wake HTTP pollers."""
+    _prune_inbox_for(to_id)
+    q = pending_inbox[to_id]
+    if dedup_key:
+        filtered = deque((ev for ev in q if ev.get("_dedup") != dedup_key), maxlen=INBOX_MAX_PER_USER)
+        q.clear()
+        q.extend(filtered)
+    item = dict(event)
+    item["seq"] = _next_inbox_seq()
+    item["ts"] = time.time()
+    item["queued"] = True
+    if dedup_key:
+        item["_dedup"] = dedup_key
+    q.append(item)
+    _save_inbox()
+    inbox_events[to_id].set()
+    return _clean_inbox_event(item)
+
+
+def get_inbox_events(dev_id: str, after_seq: int = 0) -> list[dict]:
+    """Return pending offline events for dev_id with seq > after_seq without deleting them."""
+    _prune_inbox_for(dev_id)
+    q = pending_inbox.get(dev_id)
+    if not q:
+        return []
+    return [_clean_inbox_event(ev) for ev in q if int(ev.get("seq", 0)) > after_seq]
+
+
+async def flush_inbox(ws, dev_id: str):
+    """Deliver all queued offline invites, @tags, and DMs once dev_id connects via WS."""
+    if not dev_id or ws not in client_queues:
+        return
+    _prune_inbox_for(dev_id)
+    q = pending_inbox.pop(dev_id, None)
+    if not q:
+        return
+    for ev in q:
+        enqueue_peer(ws, json.dumps(_clean_inbox_event(ev)))
+    _save_inbox()
+
+
+async def _handle_http_inbox(raw_path: str) -> tuple[HTTPStatus, str]:
+    """Serve GET /inbox?id=XXXX&after=0&wait=20 for background tag/invite notifications."""
+    parsed = urllib.parse.urlsplit(raw_path or "")
+    qs = urllib.parse.parse_qs(parsed.query)
+    dev_id = _clean_device_id((qs.get("id") or [""])[0])
+    if not dev_id:
+        return HTTPStatus.BAD_REQUEST, json.dumps({"error": "invalid id"})
+    try:
+        after_seq = max(0, int((qs.get("after") or ["0"])[0]))
+    except (TypeError, ValueError):
+        after_seq = 0
+    try:
+        wait_sec = min(20.0, max(0.0, float((qs.get("wait") or ["0"])[0])))
+    except (TypeError, ValueError):
+        wait_sec = 0.0
+
+    events = get_inbox_events(dev_id, after_seq)
+    if not events and wait_sec > 0:
+        ev = inbox_events[dev_id]
+        ev.clear()
+        events = get_inbox_events(dev_id, after_seq)
+        if not events:
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=wait_sec)
+            except asyncio.TimeoutError:
+                pass
+            events = get_inbox_events(dev_id, after_seq)
+    return HTTPStatus.OK, json.dumps({"id": dev_id, "events": events})
+
+
+_load_inbox()
+
+
 # Compatibility: modern websockets (>= 13.0) vs older websockets (< 13.0)
 try:
     from websockets.asyncio.server import serve
 
-    def health_check(connection, request):
-        """Respond to plain HTTP GET / with 200 OK so Render health check passes."""
-        if getattr(request, "path", "") in ("/", "/health", "/healthz"):
+    async def health_check(connection, request):
+        """Respond to plain HTTP GET / health check and /inbox background polls."""
+        raw_path = getattr(request, "path", "") or ""
+        path = urllib.parse.urlsplit(raw_path).path
+        if path in ("/", "/health", "/healthz"):
             return connection.respond(HTTPStatus.OK, "OK\n")
+        if path == "/inbox":
+            status, body = await _handle_http_inbox(raw_path)
+            return connection.respond(status, body)
         return None
 
     IS_MODERN_WS = True
@@ -118,8 +280,12 @@ except ImportError:
     from websockets.server import serve
 
     async def health_check(path, request_headers):
-        if path in ("/", "/health", "/healthz"):
+        clean_path = urllib.parse.urlsplit(path or "").path
+        if clean_path in ("/", "/health", "/healthz"):
             return (HTTPStatus.OK, [], b"OK\n")
+        if clean_path == "/inbox":
+            status, body = await _handle_http_inbox(path or "")
+            return (status, [("Content-Type", "application/json")], body.encode("utf-8"))
         return None
 
     IS_MODERN_WS = False
@@ -385,6 +551,7 @@ async def handle_text(ws, text: str):
         dev_id = await register_device_id(ws, msg.get("device_id"), msg.get("session_id"))
         if dev_id:
             enqueue_peer(ws, json.dumps({"type": "registered", "device_id": dev_id}))
+            await flush_inbox(ws, dev_id)
         return
 
     if mtype == "presence":
@@ -420,16 +587,24 @@ async def handle_text(ws, text: str):
         if not to_id or not invite_code or not isinstance(ch, int):
             enqueue_peer(ws, json.dumps({"type": "invite_status", "to": to_id, "ok": False, "reason": "invalid"}))
             return
-        target_ws = get_active_ws(to_id)
-        if target_ws is None:
-            enqueue_peer(ws, json.dumps({"type": "invite_status", "to": to_id, "ok": False, "reason": "offline"}))
-            return
-        enqueue_peer(target_ws, json.dumps({
+        invite_ev = {
             "type": "invite_incoming",
             "from": from_id or "????",
             "invite_code": invite_code,
             "channel": ch,
-        }))
+        }
+        target_ws = get_active_ws(to_id)
+        if target_ws is None:
+            queue_offline_event(to_id, invite_ev, dedup_key=f"inv:{from_id}:{invite_code}")
+            enqueue_peer(ws, json.dumps({
+                "type": "invite_status",
+                "to": to_id,
+                "ok": True,
+                "queued": True,
+                "invite_code": invite_code,
+            }))
+            return
+        enqueue_peer(target_ws, json.dumps(invite_ev))
         enqueue_peer(ws, json.dumps({
             "type": "invite_status",
             "to": to_id,
@@ -467,18 +642,21 @@ async def handle_text(ws, text: str):
                 mentions.append(mid)
 
         if to_id:
-            target_ws = get_active_ws(to_id)
-            if target_ws is None:
-                enqueue_peer(ws, json.dumps({"type": "chat_status", "to": to_id, "ok": False, "reason": "offline"}))
-                return
-            enqueue_peer(target_ws, json.dumps({
+            dm_ev = {
                 "type": "chat",
                 "from": from_id,
                 "to": to_id,
                 "dm": True,
                 "text": text,
                 "mentions": mentions,
-            }))
+            }
+            target_ws = get_active_ws(to_id)
+            if target_ws is None:
+                if not msg.get("from_invite"):
+                    queue_offline_event(to_id, dm_ev)
+                enqueue_peer(ws, json.dumps({"type": "chat_status", "to": to_id, "ok": True, "queued": True}))
+                return
+            enqueue_peer(target_ws, json.dumps(dm_ev))
             return
 
         ch = msg.get("channel")
@@ -502,16 +680,19 @@ async def handle_text(ws, text: str):
                 enqueue_peer(peer, payload)
                 delivered.add(peer)
         for mid in mentions:
+            tag_ev = {
+                "type": "tag_alert",
+                "from": from_id,
+                "to": mid,
+                "channel": ch,
+                "invite_code": code or "",
+                "text": text,
+            }
             target_ws = get_active_ws(mid)
             if target_ws is not None and target_ws is not ws and target_ws not in delivered:
-                enqueue_peer(target_ws, json.dumps({
-                    "type": "tag_alert",
-                    "from": from_id,
-                    "to": mid,
-                    "channel": ch,
-                    "invite_code": code or "",
-                    "text": text,
-                }))
+                enqueue_peer(target_ws, json.dumps(tag_ev))
+            elif target_ws is None and mid != from_id:
+                queue_offline_event(mid, tag_ev)
         return
 
     if mtype == "join":
@@ -535,6 +716,8 @@ async def handle_text(ws, text: str):
                 "invite_code": new_code or "",
                 "peers": count,
             }))
+            if ws_to_id.get(ws):
+                await flush_inbox(ws, ws_to_id[ws])
             if not already:
                 await broadcast_peer_count(ch, new_code, exclude=ws)
             remote = getattr(ws, "remote_address", "client")

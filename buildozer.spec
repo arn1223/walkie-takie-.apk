@@ -31,7 +31,7 @@ android.gradle_dependencies = com.google.zxing:core:3.5.3
 orientation = portrait
 
 # (list) Permissions
-android.permissions = RECORD_AUDIO,INTERNET,ACCESS_NETWORK_STATE,CHANGE_WIFI_MULTICAST_STATE,ACCESS_WIFI_STATE,POST_NOTIFICATIONS,CAMERA
+android.permissions = RECORD_AUDIO,INTERNET,ACCESS_NETWORK_STATE,CHANGE_WIFI_MULTICAST_STATE,ACCESS_WIFI_STATE,POST_NOTIFICATIONS,CAMERA,FOREGROUND_SERVICE,WAKE_LOCK
 
 # (bool) Automatically accept SDK license
 android.accept_sdk_license = True
@@ -53,6 +53,9 @@ android.add_src = java_src
 
 # (str) Custom Activity entry point extending PythonActivity for dispatchKeyEvent
 android.entrypoint = org.walkietalkie.pttwalkietalkie.WalkieActivity
+
+# (list) Background foreground service for message and invite alerts when UI is closed
+services = Walkiebg:service.py:foreground:sticky
 
 # (list) Architecture to build
 android.archs = armeabi-v7a

@@ -16,6 +16,8 @@ import random
 import string
 import threading
 import collections
+import urllib.parse
+import urllib.request
 
 SAMPLE_RATE = 16000
 CHUNK_SIZE = 512
@@ -181,6 +183,42 @@ def normalize_relay_url(url):
         else:
             url += "/ws"
     return url
+
+
+def relay_http_base(url):
+    """Convert a ws:// or wss:// relay endpoint into its corresponding HTTP(S) base URL."""
+    ws_url = normalize_relay_url(url)
+    if not ws_url:
+        return ""
+    if ws_url.startswith("wss://"):
+        http_url = "https://" + ws_url[6:]
+    elif ws_url.startswith("ws://"):
+        http_url = "http://" + ws_url[5:]
+    else:
+        http_url = ws_url
+    if http_url.endswith("/ws"):
+        http_url = http_url[:-3]
+    return http_url.rstrip("/")
+
+
+def fetch_cloud_inbox(relay_url, fixed_id, after_seq=0, wait_seconds=0.0, timeout=28.0):
+    """Fetch queued offline @tags, DMs, and invites from the relay HTTP /inbox endpoint."""
+    base = relay_http_base(relay_url)
+    fid = (fixed_id or "").strip().upper()
+    if not base or not fid:
+        return []
+    query = urllib.parse.urlencode({
+        "id": fid,
+        "after": int(after_seq),
+        "wait": round(max(0.0, float(wait_seconds)), 1),
+    })
+    req = urllib.request.Request(f"{base}/inbox?{query}", method="GET")
+    ctx = _create_ssl_context() if base.startswith("https://") else None
+    with urllib.request.urlopen(req, timeout=max(2.0, float(timeout)), context=ctx) as resp:
+        raw = resp.read().decode("utf-8", errors="ignore")
+    data = json.loads(raw or "{}")
+    events = data.get("events")
+    return events if isinstance(events, list) else []
 
 
 def _local_ipv4_addresses():

@@ -87,6 +87,90 @@ def compute_wire_channel(channel: int, is_private: bool = False, invite_code: st
     return (PRIVATE_MODE_OFFSET + base) if is_private else base
 
 
+def default_bg_state_path(app_data_dir: str = None) -> str:
+    """Return path for background service coordination state next to walkie_profile.json."""
+    profile_path = default_profile_path(app_data_dir=app_data_dir)
+    return os.path.join(os.path.dirname(os.path.abspath(profile_path)), "walkie_bg_state.json")
+
+
+def read_profile_readonly(app_data_dir: str = None) -> tuple[str, dict[str, str]]:
+    """Read fixed_id and {id: name} map from walkie_profile.json without creating/mutating it."""
+    path = default_profile_path(app_data_dir=app_data_dir)
+    if not os.path.isfile(path):
+        return "", {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return "", {}
+    if not isinstance(data, dict):
+        return "", {}
+    fid = normalize_fixed_id(data.get("fixed_id", ""))
+    names: dict[str, str] = {}
+    for entry in data.get("friends", []):
+        if not isinstance(entry, dict):
+            continue
+        eid = normalize_fixed_id(entry.get("id", ""))
+        if eid:
+            names[eid] = str(entry.get("name", "")).strip()[:24] or f"Friend-{eid}"
+    return fid, names
+
+
+class BgStateStore:
+    """Thread- and multi-process-safe state shared between main app and background service."""
+
+    def __init__(self, storage_path: str = None, app_data_dir: str = None):
+        self.storage_path = storage_path or default_bg_state_path(app_data_dir=app_data_dir)
+        self._lock = threading.Lock()
+
+    def read(self) -> dict:
+        with self._lock:
+            return self._read_locked()
+
+    def _read_locked(self) -> dict:
+        if not os.path.isfile(self.storage_path):
+            return {}
+        try:
+            with open(self.storage_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def update(self, **fields) -> dict:
+        with self._lock:
+            data = self._read_locked()
+            data.update(fields)
+            parent = os.path.dirname(os.path.abspath(self.storage_path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = f"{self.storage_path}.{os.getpid()}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=2)
+            os.replace(tmp_path, self.storage_path)
+            return data
+
+    def mark_main_active(self, relay_url: str = "", active: bool = True, last_seq: int | None = None):
+        patch = {
+            "main_active": bool(active),
+            "main_active_ts": time.time(),
+        }
+        if relay_url:
+            patch["relay_url"] = relay_url
+        if last_seq is not None:
+            cur = int(self.read().get("last_inbox_seq", 0) or 0)
+            patch["last_inbox_seq"] = max(cur, int(last_seq))
+        return self.update(**patch)
+
+    def mark_bg_notified(self, seq: int):
+        cur = self.read()
+        val = int(seq)
+        return self.update(
+            last_inbox_seq=max(int(cur.get("last_inbox_seq", 0) or 0), val),
+            last_bg_notified_seq=max(int(cur.get("last_bg_notified_seq", 0) or 0), val),
+        )
+
+
 def default_profile_path(app_data_dir: str = None) -> str:
     """Return a writable profile JSON path for Android app storage or Desktop home."""
     env_dir = os.environ.get("WALKIE_PROFILE_DIR", "").strip()
@@ -360,6 +444,105 @@ def send_windows_notification(title: str, body: str) -> bool:
 
     threading.Thread(target=_dispatch, daemon=True).start()
     return True
+
+
+_ANDROID_NOTIF_SEQ = [2000]
+
+
+def send_android_notification(
+    title: str,
+    body: str,
+    context=None,
+    activity_cls_name: str = "org.walkietalkie.pttwalkietalkie.WalkieActivity",
+    notif_id: int | None = None,
+) -> bool:
+    """Post a high-priority Android notification from either an Activity or background Service."""
+    try:
+        from jnius import autoclass
+        Context = autoclass("android.content.Context")
+        Intent = autoclass("android.content.Intent")
+        PendingIntent = autoclass("android.app.PendingIntent")
+        NotificationManager = autoclass("android.app.NotificationManager")
+        NotificationBuilder = autoclass("android.app.Notification$Builder")
+        BigTextStyle = autoclass("android.app.Notification$BigTextStyle")
+        RingtoneManager = autoclass("android.media.RingtoneManager")
+        BuildVersion = autoclass("android.os.Build$VERSION")
+        JString = autoclass("java.lang.String")
+    except Exception:
+        return False
+
+    try:
+        if context is None:
+            PythonActivity = autoclass("org.kivy.android.PythonActivity")
+            context = PythonActivity.mActivity
+        if context is None:
+            return False
+        ctx = context.getApplicationContext()
+        nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE)
+        if nm is None:
+            return False
+
+        sdk = BuildVersion.SDK_INT
+        channel_id = "walkie_tags_ch"
+        sound_uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        if sdk >= 26:
+            NotificationChannel = autoclass("android.app.NotificationChannel")
+            AudioAttributesBuilder = autoclass("android.media.AudioAttributes$Builder")
+            AudioAttributes = autoclass("android.media.AudioAttributes")
+            ch = NotificationChannel(
+                JString(channel_id),
+                JString("Walkie Tags & Invites"),
+                NotificationManager.IMPORTANCE_HIGH,
+            )
+            ch.enableVibration(True)
+            attrs = (
+                AudioAttributesBuilder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            )
+            ch.setSound(sound_uri, attrs)
+            nm.createNotificationChannel(ch)
+            builder = NotificationBuilder(ctx, JString(channel_id))
+        else:
+            builder = NotificationBuilder(ctx)
+            builder.setPriority(1)
+            builder.setSound(sound_uri)
+
+        target_cls = autoclass(activity_cls_name)
+        launch_intent = Intent(ctx, target_cls)
+        launch_intent.setFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK
+            | Intent.FLAG_ACTIVITY_SINGLE_TOP
+            | Intent.FLAG_ACTIVITY_CLEAR_TOP
+        )
+        flags = PendingIntent.FLAG_UPDATE_CURRENT
+        if sdk >= 23:
+            flags |= PendingIntent.FLAG_IMMUTABLE
+        pi = PendingIntent.getActivity(ctx, 0, launch_intent, flags)
+
+        app_info = ctx.getApplicationInfo()
+        small_icon = getattr(app_info, "icon", 0) or 17301659
+        clean_title = str(title)[:64]
+        clean_body = str(body)[:240]
+        builder.setSmallIcon(int(small_icon))
+        builder.setContentTitle(JString(clean_title))
+        builder.setContentText(JString(clean_body))
+        builder.setStyle(BigTextStyle().bigText(JString(clean_body)))
+        builder.setWhen(int(time.time() * 1000))
+        builder.setShowWhen(True)
+        builder.setAutoCancel(True)
+        builder.setContentIntent(pi)
+        if notif_id is None:
+            _ANDROID_NOTIF_SEQ[0] += 1
+            nid = _ANDROID_NOTIF_SEQ[0]
+        else:
+            nid = int(notif_id)
+        nm.notify(nid, builder.build())
+        return True
+    except Exception as e:
+        print(f"[Notify] Android notification skipped: {e}")
+        return False
 
 
 def encode_beacon_packet(

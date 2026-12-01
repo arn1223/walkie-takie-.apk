@@ -23,6 +23,7 @@ from walkie_net import (
     get_broadcast_targets,
 )
 from walkie_friends import (
+    BgStateStore,
     FriendsStore,
     LanPresenceService,
     normalize_fixed_id,
@@ -32,6 +33,7 @@ from walkie_friends import (
     compute_wire_channel,
     extract_mentions,
     format_chat_entry,
+    send_android_notification,
     send_windows_notification,
 )
 from walkie_qr import (
@@ -156,84 +158,9 @@ if HAS_KIVY:
             except Exception:
                 return False
 
-        _NOTIF_SEQ = [2000]
-
-        def _next_notif_id():
-            _NOTIF_SEQ[0] += 1
-            return _NOTIF_SEQ[0]
-
         def _send_android_notification(title, body, notif_id=None):
             """Fire an expandable Android notification banner in the Notification Drawer (Android 5-17+)."""
-            try:
-                PythonActivity = autoclass('org.kivy.android.PythonActivity')
-                Context = autoclass('android.content.Context')
-                Intent = autoclass('android.content.Intent')
-                PendingIntent = autoclass('android.app.PendingIntent')
-                NotificationManager = autoclass('android.app.NotificationManager')
-                NotificationBuilder = autoclass('android.app.Notification$Builder')
-                BigTextStyle = autoclass('android.app.Notification$BigTextStyle')
-                RingtoneManager = autoclass('android.media.RingtoneManager')
-                BuildVersion = autoclass('android.os.Build$VERSION')
-                JString = autoclass('java.lang.String')
-
-                activity = PythonActivity.mActivity
-                if not activity:
-                    return
-                ctx = activity.getApplicationContext()
-                nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE)
-                if not nm:
-                    return
-
-                sdk = BuildVersion.SDK_INT
-                channel_id = "walkie_tags_ch"
-                sound_uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                if sdk >= 26:
-                    NotificationChannel = autoclass('android.app.NotificationChannel')
-                    AudioAttributesBuilder = autoclass('android.media.AudioAttributes$Builder')
-                    AudioAttributes = autoclass('android.media.AudioAttributes')
-                    ch = NotificationChannel(
-                        JString(channel_id),
-                        JString("Walkie Tags & Invites"),
-                        NotificationManager.IMPORTANCE_HIGH,
-                    )
-                    ch.enableVibration(True)
-                    attrs = (
-                        AudioAttributesBuilder()
-                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build()
-                    )
-                    ch.setSound(sound_uri, attrs)
-                    nm.createNotificationChannel(ch)
-                    builder = NotificationBuilder(ctx, JString(channel_id))
-                else:
-                    builder = NotificationBuilder(ctx)
-                    builder.setPriority(1)
-                    builder.setSound(sound_uri)
-
-                launch_intent = Intent(ctx, activity.getClass())
-                launch_intent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                flags = PendingIntent.FLAG_UPDATE_CURRENT
-                if sdk >= 23:
-                    flags |= PendingIntent.FLAG_IMMUTABLE
-                pi = PendingIntent.getActivity(ctx, 0, launch_intent, flags)
-
-                app_info = ctx.getApplicationInfo()
-                small_icon = getattr(app_info, "icon", 0) or 17301659
-                clean_title = str(title)[:64]
-                clean_body = str(body)[:240]
-                builder.setSmallIcon(int(small_icon))
-                builder.setContentTitle(JString(clean_title))
-                builder.setContentText(JString(clean_body))
-                builder.setStyle(BigTextStyle().bigText(JString(clean_body)))
-                builder.setWhen(int(time.time() * 1000))
-                builder.setShowWhen(True)
-                builder.setAutoCancel(True)
-                builder.setContentIntent(pi)
-                nid = _next_notif_id() if notif_id is None else int(notif_id)
-                nm.notify(nid, builder.build())
-            except Exception as e:
-                print(f"[Notify] Android notification skipped: {e}")
+            send_android_notification(title, body, notif_id=notif_id)
 
     else:
         def _configure_media_keys(intercept_vol_up=True):
@@ -765,6 +692,8 @@ if HAS_KIVY:
         def build(self):
             self.title = "Retro Walkie-Talkie"
             self.friends_store = FriendsStore(app_data_dir=self.user_data_dir)
+            self.bg_state = BgStateStore(app_data_dir=self.user_data_dir)
+            self._app_in_foreground = True
             self.fixed_id = self.friends_store.fixed_id
             self.device_id = self.friends_store.device_id_bytes
             self.current_channel = 1
@@ -1081,7 +1010,11 @@ if HAS_KIVY:
             root.add_widget(self.grille)
 
             self._presence_tick = 0
+            self._bg_service_started = False
+            self.bg_state.mark_main_active(relay_url=self.relay_url, active=False)
             Clock.schedule_interval(self.refresh_telemetry, 4.0)
+            if platform == 'android':
+                Clock.schedule_once(lambda dt: self._start_bg_service(), 1.2)
 
             # Auto-connect to Cloud relay if configured, otherwise start LAN
             if self.want_cloud and self.relay_url:
@@ -1170,10 +1103,51 @@ if HAS_KIVY:
                 key=lambda i: abs(self.volume_steps[i] - pct),
             )
 
+        def _start_bg_service(self):
+            """Start the persistent foreground service that notifies about messages when closed."""
+            if platform != 'android' or self._bg_service_started:
+                return
+            try:
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                act = PythonActivity.mActivity
+                if not act:
+                    return
+                pkg = str(act.getPackageName())
+                svc_cls = autoclass(f"{pkg}.ServiceWalkiebg")
+                svc_cls.start(act, str(self.user_data_dir or ""))
+                self._bg_service_started = True
+            except Exception as e:
+                print(f"[WalkieBG] Service start skipped: {e}")
+
+        def _sync_bg_heartbeat(self, active=None, last_seq=None):
+            if active is None:
+                active = (
+                    self._app_in_foreground
+                    and self.net_mode == "cloud"
+                    and bool(self.ws_client and self.ws_client.connected)
+                )
+            else:
+                active = bool(active and self._app_in_foreground)
+            self.bg_state.mark_main_active(
+                relay_url=self.relay_url or DEFAULT_RELAY_URL,
+                active=active,
+                last_seq=last_seq,
+            )
+
+        def _should_notify_seq(self, seq):
+            if not seq:
+                return True
+            state = self.bg_state.read()
+            already_bg = int(state.get("last_bg_notified_seq", 0) or 0)
+            self._sync_bg_heartbeat(last_seq=seq)
+            return int(seq) > already_bg
+
         def refresh_telemetry(self, dt):
             self.battery_label.text = f"BAT {get_actual_battery()}%"
             self.wifi_label.text = get_actual_wifi_bars()
             self._sync_android_media_vol_ui()
+            if self.net_mode == "cloud":
+                self._sync_bg_heartbeat()
             self._presence_tick = (self._presence_tick + 1) % 2
             if self._presence_tick == 0:
                 self._request_presence()
@@ -1312,12 +1286,14 @@ if HAS_KIVY:
                 self.net_mode = "cloud"
                 self.net_mode_btn.text = "CLOUD ON"
                 self.net_mode_btn.background_color = (0.1, 0.28, 0.65, 1)
+                self._sync_bg_heartbeat(active=True)
                 self._request_presence()
                 self._update_friends_btn_label()
                 self._update_peer_ui()
             else:
                 self.net_mode = "lan"
                 self._room_count_synced = False
+                self._sync_bg_heartbeat(active=False)
                 self.online_friends.clear()
                 self.net_mode_btn.text = "LAN Mode"
                 self.net_mode_btn.background_color = (0.1, 0.4, 0.15, 1)
@@ -1348,6 +1324,7 @@ if HAS_KIVY:
             if self.ws_client:
                 self.ws_client.close()
                 self.ws_client = None
+            self._sync_bg_heartbeat(active=False)
             if to_lan:
                 self.net_mode = "lan"
                 self._room_count_synced = False
@@ -1390,8 +1367,9 @@ if HAS_KIVY:
                         fid = msg.get("from", "")
                         code = msg.get("invite_code", "")
                         ch = msg.get("channel", 0)
+                        seq = msg.get("seq")
                         Clock.schedule_once(
-                            lambda dt, f=fid, c=code, w=ch: self._show_incoming_invite_popup(f, c, w), 0
+                            lambda dt, f=fid, c=code, w=ch, s=seq: self._show_incoming_invite_popup(f, c, w, seq=s), 0
                         )
                     elif mtype in ("invite_status", "invite_reply"):
                         Clock.schedule_once(lambda dt, m=msg: self._on_invite_feedback(m), 0)
@@ -1430,6 +1408,7 @@ if HAS_KIVY:
             if not self.want_cloud:
                 return
             self.net_mode = "lan"
+            self._sync_bg_heartbeat(active=False)
             self.peer_count = 0
             self._room_count_synced = False
             self.online_friends.clear()
@@ -1543,7 +1522,7 @@ if HAS_KIVY:
             self._append_chat_entry(entry, incoming=True)
             who = self.friends_store.display_name(msg.get("from", ""))
             if entry["dm"] or entry["tagged_me"]:
-                if not msg.get("from_invite"):
+                if not msg.get("from_invite") and self._should_notify_seq(msg.get("seq")):
                     _send_android_notification(
                         f"@{who}" if entry["tagged_me"] else f"DM from {who}",
                         entry["text"],
@@ -1564,12 +1543,15 @@ if HAS_KIVY:
             )
             self._append_chat_entry(entry, incoming=True)
             who = self.friends_store.display_name(msg.get("from", ""))
-            _send_android_notification(f"@{who} tagged you ({room_tag})", entry["text"])
+            if self._should_notify_seq(msg.get("seq")):
+                _send_android_notification(f"@{who} tagged you ({room_tag})", entry["text"])
             self.lcd_status.text = f"@TAG from {who}: {entry['text'][:22]}"
 
         def _on_chat_status(self, msg):
-            if not msg.get("ok"):
-                who = self.friends_store.display_name(msg.get("to", ""))
+            who = self.friends_store.display_name(msg.get("to", ""))
+            if msg.get("queued"):
+                self.lcd_status.text = f"Queued for {who} (delivers on open)"
+            elif not msg.get("ok"):
                 self.lcd_status.text = f"{who} is offline"
 
         def _on_lan_text_packet(self, packet):
@@ -1803,7 +1785,9 @@ if HAS_KIVY:
             if mtype == "invite_status":
                 who = self.friends_store.display_name(msg.get("to", ""))
                 code = msg.get("invite_code", "")
-                if msg.get("ok"):
+                if msg.get("ok") and msg.get("queued"):
+                    status = f"Queued invite for {who} -> {code}"
+                elif msg.get("ok"):
                     status = f"Invited {who} -> Room {code}"
                 elif msg.get("reason") == "offline":
                     status = f"{who} offline (share code {code})"
@@ -2590,7 +2574,7 @@ if HAS_KIVY:
                 if self._friends_popup_status:
                     self._friends_popup_status.text = note
 
-        def _show_incoming_invite_popup(self, from_id, invite_code, channel):
+        def _show_incoming_invite_popup(self, from_id, invite_code, channel, seq=None):
             if not invite_code:
                 return
             if self._invite_popup:
@@ -2609,10 +2593,11 @@ if HAS_KIVY:
                 ),
                 incoming=True,
             )
-            _send_android_notification(
-                f"Invite from @{who}",
-                f"Private Room Code: {invite_code} — Tap to open Walkie-Talkie & join!",
-            )
+            if self._should_notify_seq(seq):
+                _send_android_notification(
+                    f"Invite from @{who}",
+                    f"Private Room Code: {invite_code} — Tap to open Walkie-Talkie & join!",
+                )
             self.lcd_status.text = f"@TAG {who} -> Room {invite_code}"
             box = BoxLayout(orientation='vertical', spacing=dp(12), padding=dp(12))
             box.add_widget(Label(
@@ -2765,9 +2750,11 @@ if HAS_KIVY:
 
         def on_pause(self):
             # Release PTT and restore normal OS volume buttons while app is backgrounded
+            self._app_in_foreground = False
             self._vol_pressed_keys.clear()
             self.on_ptt_release()
             self._stop_android_qr_scan()
+            self._sync_bg_heartbeat(active=False)
             if self._walkie_activity_cls:
                 try:
                     self._walkie_activity_cls.enableVolumeIntercept(False)
@@ -2776,10 +2763,13 @@ if HAS_KIVY:
             return True
 
         def on_resume(self):
+            self._app_in_foreground = True
             if platform == 'android':
                 _configure_media_keys(intercept_vol_up=True)
                 self._sync_android_media_vol_ui()
+                self._start_bg_service()
             if self.net_mode == "cloud":
+                self._sync_bg_heartbeat(active=True)
                 self._request_presence()
             elif self.net_mode == "lan" and self.is_powered_on and self.lan_presence.is_running:
                 self.lan_presence.probe_now()
@@ -2787,7 +2777,9 @@ if HAS_KIVY:
 
         def on_stop(self):
             self._stopping = True
+            self._app_in_foreground = False
             self.want_cloud = False
+            self._sync_bg_heartbeat(active=False)
             self._stop_android_qr_scan()
             if self._walkie_activity_cls:
                 try:

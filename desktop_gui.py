@@ -8,6 +8,7 @@ import os
 import queue
 import socket
 import threading
+import sys
 import tkinter as tk
 from tkinter import filedialog, font as tkfont
 import numpy as np
@@ -140,6 +141,59 @@ class DesktopWalkieGUI:
             self._start_lan_receiver()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._tray_icon = None
+        if sys.platform == "win32":
+            self._start_tray()
+
+    def _start_tray(self):
+        """Keep the Windows radio connected after its window is hidden."""
+        try:
+            import pystray
+            from PIL import Image, ImageDraw
+        except ImportError as exc:
+            print(f"[Tray] Background tray unavailable: {exc}")
+            return
+
+        image = Image.new("RGBA", (64, 64), (18, 19, 23, 255))
+        draw = ImageDraw.Draw(image)
+        draw.ellipse((9, 9, 55, 55), fill=(20, 230, 71, 255))
+        draw.ellipse((19, 19, 45, 45), fill=(18, 19, 23, 255))
+        menu = pystray.Menu(
+            pystray.MenuItem(
+                "Show Walkie-Talkie",
+                lambda icon, item: self.root.after(0, self._show_window),
+                default=True,
+            ),
+            pystray.MenuItem(
+                "Start voice transmission",
+                lambda icon, item: self.root.after(0, self.on_ptt_press),
+                enabled=lambda item: not self.is_transmitting and self.is_powered_on,
+            ),
+            pystray.MenuItem(
+                "Stop voice transmission",
+                lambda icon, item: self.root.after(0, self.on_ptt_release),
+                enabled=lambda item: self.is_transmitting,
+            ),
+            pystray.MenuItem(
+                "Exit",
+                lambda icon, item: self.root.after(0, self._on_close),
+            ),
+        )
+        self._tray_icon = pystray.Icon("RetroWalkieTalkie", image, "Retro Walkie-Talkie", menu)
+        self._tray_icon.run_detached()
+        self.root.protocol("WM_DELETE_WINDOW", self._hide_to_tray)
+
+    def _hide_to_tray(self):
+        if self._tray_icon:
+            self.root.withdraw()
+        else:
+            self._on_close()
+
+    def _show_window(self):
+        self.root.deiconify()
+        self.root.state("normal")
+        self.root.lift()
+        self.root.focus_force()
 
     def _build_ui(self):
         main_wrap = tk.Frame(self.root, bg=COLOR_BG)
@@ -870,8 +924,10 @@ class DesktopWalkieGUI:
         self.lcd_status.configure(text=f"@TAG {who} ({room_tag}): {entry['text'][:20]}")
 
     def _on_chat_status(self, msg):
-        if not msg.get("ok"):
-            who = self.friends_store.display_name(msg.get("to", ""))
+        who = self.friends_store.display_name(msg.get("to", ""))
+        if msg.get("queued"):
+            self.lcd_status.configure(text=f"Queued for {who} (delivers on open)")
+        elif not msg.get("ok"):
             self.lcd_status.configure(text=f"{who} is offline")
 
     def _on_lan_text_packet(self, packet):
@@ -989,7 +1045,9 @@ class DesktopWalkieGUI:
         if mtype == "invite_status":
             who = self.friends_store.display_name(msg.get("to", ""))
             code = msg.get("invite_code", "")
-            if msg.get("ok"):
+            if msg.get("ok") and msg.get("queued"):
+                status = f"Queued invite for {who} -> {code}"
+            elif msg.get("ok"):
                 status = f"Invited {who} -> Room {code}"
             elif msg.get("reason") == "offline":
                 status = f"{who} offline (share code {code})"
@@ -1822,6 +1880,9 @@ class DesktopWalkieGUI:
     def _on_close(self):
         self._closing = True
         self.is_transmitting = False
+        if self._tray_icon:
+            self._tray_icon.stop()
+            self._tray_icon = None
         self._close_qr_win()
         self._rx_queue.stop()
         self._stop_lan_receiver()

@@ -355,13 +355,17 @@ def run_cloud_connection(relay_url: str, out_stream):
                     send_windows_notification(f"@{who} tagged you ({room_tag})", entry["text"])
                     print("\n" + entry["line"])
                 elif mtype == "chat_status":
-                    if not msg.get("ok"):
-                        who = friends_store.display_name(msg.get("to", ""))
+                    who = friends_store.display_name(msg.get("to", ""))
+                    if msg.get("queued"):
+                        print(f"[*] Queued message for {who} (delivers when online)")
+                    elif not msg.get("ok"):
                         print(f"[!] {who} is offline")
                 elif mtype == "invite_status":
                     who = friends_store.display_name(msg.get("to", ""))
                     code = msg.get("invite_code", "")
-                    if msg.get("ok"):
+                    if msg.get("ok") and msg.get("queued"):
+                        print(f"[*] Invite queued for {who} (Room {code} - delivers when online)")
+                    elif msg.get("ok"):
                         print(f"[+] Invite sent to {who} (Room {code})")
                     else:
                         print(f"[!] {who} is offline (share code {code})")
