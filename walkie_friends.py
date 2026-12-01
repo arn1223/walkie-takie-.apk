@@ -426,7 +426,10 @@ def send_windows_notification(title: str, body: str) -> bool:
         "$doc = New-Object Windows.Data.Xml.Dom.XmlDocument\n"
         "$doc.LoadXml($xmlStr)\n"
         "$toast = New-Object Windows.UI.Notifications.ToastNotification $doc\n"
-        '$appId = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe"\n'
+        '$appId = "RetroWalkieTalkie.App"\n'
+        '$regPath = "HKCU:\\Software\\Classes\\AppUserModelId\\$appId"\n'
+        'if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }\n'
+        'Set-ItemProperty -Path $regPath -Name "DisplayName" -Value "Retro Walkie-Talkie" -Force\n'
         "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)\n"
     )
     encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")

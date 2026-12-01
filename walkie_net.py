@@ -64,7 +64,7 @@ class NoiseGate:
     def reset(self):
         self._hold = 0
 
-    def allow_bytes(self, raw_audio):
+    def allow_bytes(self, raw_audio, rx_active=False):
         """Return True if PCM bytes contain voice above threshold (or inside hold tail)."""
         usable = len(raw_audio) - (len(raw_audio) % 2)
         if usable <= 0:
@@ -73,24 +73,26 @@ class NoiseGate:
         if not samples:
             return False
         rms = math.sqrt(sum(s * s for s in samples) / len(samples))
-        if rms >= self.threshold_rms:
+        thresh = self.threshold_rms * 3.0 if rx_active else self.threshold_rms
+        if rms >= thresh:
             self._hold = self.hold_chunks
             return True
-        if self._hold > 0:
+        if self._hold > 0 and not rx_active:
             self._hold -= 1
             return True
         return False
 
-    def allow_numpy(self, arr):
+    def allow_numpy(self, arr, rx_active=False):
         """Return True if int16 numpy array contains voice above threshold."""
         if arr.size == 0:
             return False
         sub = arr.ravel()[::4].astype(float)
         rms = math.sqrt(float((sub * sub).mean()))
-        if rms >= self.threshold_rms:
+        thresh = self.threshold_rms * 3.0 if rx_active else self.threshold_rms
+        if rms >= thresh:
             self._hold = self.hold_chunks
             return True
-        if self._hold > 0:
+        if self._hold > 0 and not rx_active:
             self._hold -= 1
             return True
         return False

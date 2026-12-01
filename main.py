@@ -358,6 +358,7 @@ if HAS_KIVY:
             self.thread = None
             self.channel = 1
             self._lock = threading.Lock()
+            self._last_rx_ts_fn = None
 
         def start(self, channel):
             with self._lock:
@@ -388,7 +389,8 @@ if HAS_KIVY:
                             read_bytes = recorder.read(byte_buf, 0, len(byte_buf))
                             if read_bytes > 0:
                                 raw = bytes(byte_buf[:read_bytes])
-                                if not gate.allow_bytes(raw):
+                                rx_active = bool(self._last_rx_ts_fn and (time.monotonic() - self._last_rx_ts_fn()) < 0.25)
+                                if not gate.allow_bytes(raw, rx_active=rx_active):
                                     continue
                                 boosted = scale_pcm_bytes(raw, TX_GAIN)
                                 if boosted:
@@ -413,7 +415,8 @@ if HAS_KIVY:
                     with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype='int16', blocksize=CHUNK_SIZE) as stream:
                         while self.is_recording:
                             data, _ = stream.read(CHUNK_SIZE)
-                            if not gate.allow_numpy(data):
+                            rx_active = bool(self._last_rx_ts_fn and (time.monotonic() - self._last_rx_ts_fn()) < 0.25)
+                            if not gate.allow_numpy(data, rx_active=rx_active):
                                 continue
                             boosted = np.clip(data.astype(np.float32) * TX_GAIN, -32768, 32767).astype(np.int16)
                             self._send_packet(header + boosted.tobytes())
@@ -464,6 +467,7 @@ if HAS_KIVY:
             self.volume_factor = 1.0
             self._player = None
             self._player_lock = threading.Lock()
+            self._last_rx_ts = 0.0
 
         def set_volume(self, percent):
             self.volume_factor = max(0.0, min(1.0, percent / 100.0))
@@ -523,6 +527,7 @@ if HAS_KIVY:
                 return
 
             self.on_speaker_detected(packet[4:8].decode('ascii', errors='ignore'))
+            self._last_rx_ts = time.monotonic()
             raw_audio = packet[9:]
             current_gain = self.volume_factor * RX_GAIN
 
@@ -757,6 +762,8 @@ if HAS_KIVY:
             )
             self.cloud_receiver = CloudReceiver(self.device_id, self.handle_speaker_detected)
             self.cloud_receiver.set_volume(self.volume_steps[self.vol_index])
+            self.lan_transmitter._last_rx_ts_fn = lambda: self.lan_receiver._last_rx_ts
+            self.cloud_transmitter._last_rx_ts_fn = lambda: self.cloud_receiver._last_rx_ts
 
             # Android Runtime Permissions & Media Volume Routing (leave Vol Up/Down for Media)
             self._walkie_activity_cls = None

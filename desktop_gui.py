@@ -120,6 +120,7 @@ class DesktopWalkieGUI:
         self._lan_sock = None
         self._lan_running = False
         self._speaker_reset_after = None
+        self._last_rx_ts = 0.0
         self._ui_queue = queue.Queue()
         self.lan_presence = LanPresenceService(
             self.device_id,
@@ -478,6 +479,7 @@ class DesktopWalkieGUI:
         usable = len(raw_audio) - (len(raw_audio) % 2)
         if usable <= 0:
             return
+        self._last_rx_ts = time.monotonic()
         self._post_ui(lambda sid=sender_id: self._show_speaker(sid))
         audio_data = np.frombuffer(raw_audio[:usable], dtype=np.int16)
         gain = self.volume_factor * RX_GAIN
@@ -1845,7 +1847,8 @@ class DesktopWalkieGUI:
             with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype='int16', blocksize=CHUNK_SIZE) as stream:
                 while self.is_transmitting and not self._closing:
                     data, _ = stream.read(CHUNK_SIZE)
-                    if not gate.allow_numpy(data):
+                    rx_active = (time.monotonic() - self._last_rx_ts) < 0.25
+                    if not gate.allow_numpy(data, rx_active=rx_active):
                         continue
                     wire_ch = self._wire_channel()
                     header = MAGIC_HEADER + self.device_id + bytes([wire_ch])

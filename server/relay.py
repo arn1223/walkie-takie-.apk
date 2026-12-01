@@ -532,9 +532,12 @@ async def handle_audio(sender, data: bytes):
     elif channel not in active_channels:
         return
 
-    # Forward only to peers on the matching channel and invite_code scope
+    # Forward only to peers on the matching channel and invite_code scope (never back to same device_id)
+    sender_id = ws_to_id.get(sender)
     for peer in list(channels[channel]):
         if peer is not sender and client_invite_codes.get(peer) == sender_code:
+            if sender_id and ws_to_id.get(peer) == sender_id:
+                continue
             enqueue_peer(peer, data)
 
 
