@@ -24,11 +24,14 @@ requirements = python3==3.11.1,hostpython3==3.11.1,kivy==2.2.1,pyjnius,certifi
 # (bool) Enable AndroidX support. Required when targeting Android API 33+
 android.enable_androidx = True
 
+# (list) Gradle dependencies (pure-Java ZXing Core for live Android QR scanning)
+android.gradle_dependencies = com.google.zxing:core:3.5.3
+
 # (str) Supported orientation (one of landscape, sensorLandscape, portrait or all)
 orientation = portrait
 
 # (list) Permissions
-android.permissions = RECORD_AUDIO,INTERNET,ACCESS_NETWORK_STATE,CHANGE_WIFI_MULTICAST_STATE,ACCESS_WIFI_STATE
+android.permissions = RECORD_AUDIO,INTERNET,ACCESS_NETWORK_STATE,CHANGE_WIFI_MULTICAST_STATE,ACCESS_WIFI_STATE,POST_NOTIFICATIONS,CAMERA
 
 # (bool) Automatically accept SDK license
 android.accept_sdk_license = True

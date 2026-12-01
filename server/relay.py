@@ -313,6 +313,68 @@ async def handle_text(ws, text: str):
             }))
         return
 
+    if mtype == "chat":
+        text = str(msg.get("text") or "").strip()[:400]
+        if not text:
+            return
+        if msg.get("device_id") or msg.get("from"):
+            register_device_id(ws, msg.get("device_id") or msg.get("from"))
+        from_id = ws_to_id.get(ws) or _clean_device_id(msg.get("from")) or "????"
+        to_id = _clean_device_id(msg.get("to"))
+        mentions = []
+        for raw_m in (msg.get("mentions") or [])[:10]:
+            mid = _clean_device_id(raw_m)
+            if mid and mid not in mentions:
+                mentions.append(mid)
+
+        if to_id:
+            target_ws = id_to_ws.get(to_id)
+            if target_ws is None or target_ws not in client_queues:
+                enqueue_peer(ws, json.dumps({"type": "chat_status", "to": to_id, "ok": False, "reason": "offline"}))
+                return
+            enqueue_peer(target_ws, json.dumps({
+                "type": "chat",
+                "from": from_id,
+                "to": to_id,
+                "dm": True,
+                "text": text,
+                "mentions": mentions,
+            }))
+            return
+
+        ch = msg.get("channel")
+        if not isinstance(ch, int) or not (0 <= ch <= 255):
+            ch = next(iter(client_channels.get(ws, ())), 1)
+        code = _clean_invite_code(msg.get("invite_code"))
+        if ws in client_invite_codes and code is None and ch in client_channels.get(ws, set()):
+            code = client_invite_codes.get(ws)
+        payload = json.dumps({
+            "type": "chat",
+            "from": from_id,
+            "channel": ch,
+            "invite_code": code or "",
+            "dm": False,
+            "text": text,
+            "mentions": mentions,
+        })
+        delivered = set()
+        for peer in room_peers(ch, code):
+            if peer is not ws:
+                enqueue_peer(peer, payload)
+                delivered.add(peer)
+        for mid in mentions:
+            target_ws = id_to_ws.get(mid)
+            if target_ws is not None and target_ws is not ws and target_ws not in delivered:
+                enqueue_peer(target_ws, json.dumps({
+                    "type": "tag_alert",
+                    "from": from_id,
+                    "to": mid,
+                    "channel": ch,
+                    "invite_code": code or "",
+                    "text": text,
+                }))
+        return
+
     if mtype == "join":
         ch = msg.get("channel")
         if isinstance(ch, int) and 0 <= ch <= 255:

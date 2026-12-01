@@ -4,10 +4,16 @@ Pure standard library so it works identically on Android (p4a) and Desktop.
 """
 
 import os
+import re
+import sys
 import json
+import time
 import zlib
+import base64
 import random
 import threading
+import subprocess
+from xml.sax.saxutils import escape as _xml_escape
 
 ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 FIXED_ID_LEN = 4
@@ -155,6 +161,23 @@ class FriendsStore:
         with self._lock:
             return [item["id"] for item in self._friends]
 
+    def is_friend(self, raw_id) -> bool:
+        fid = normalize_fixed_id(raw_id)
+        if not fid:
+            return False
+        with self._lock:
+            return any(item["id"] == fid for item in self._friends)
+
+    def get_name(self, raw_id) -> str:
+        fid = normalize_fixed_id(raw_id)
+        if not fid:
+            return ""
+        with self._lock:
+            for item in self._friends:
+                if item["id"] == fid:
+                    return item["name"]
+        return ""
+
     def add_friend(self, raw_id: str, name: str = "") -> tuple[bool, str]:
         fid = normalize_fixed_id(raw_id)
         if not fid:
@@ -200,3 +223,127 @@ class FriendsStore:
                 if item["id"] == fid:
                     return f"{item['name']} ({fid})"
         return f"User-{fid}"
+
+
+_MENTION_RE = re.compile(r"@([A-Za-z0-9_-]{2,24})")
+
+
+def extract_mentions(text: str, friends: list[dict] | None = None) -> list[str]:
+    """Resolve @ID and @FriendName mentions from message text into unique 4-char IDs."""
+    if not text:
+        return []
+    by_name = {}
+    if friends:
+        for entry in friends:
+            name_key = str(entry.get("name", "")).strip().lower()
+            if name_key:
+                by_name[name_key] = entry.get("id", "")
+    found = []
+    seen = set()
+    for token in _MENTION_RE.findall(text):
+        fid = by_name.get(token.lower()) or normalize_fixed_id(token)
+        if fid and fid not in seen:
+            seen.add(fid)
+            found.append(fid)
+    return found
+
+
+def format_chat_entry(
+    from_id: str,
+    text: str,
+    to_id: str = "",
+    dm: bool = False,
+    local_id: str = "",
+    friends_store: FriendsStore | None = None,
+    mentions: list[str] | None = None,
+    tag_room: str = "",
+) -> dict:
+    """Build a standardized chat record showing clear YOU-to-OTHER and OTHER-to-YOU direction."""
+    ts = time.strftime("%H:%M")
+    clean_from = normalize_fixed_id(from_id) or str(from_id or "????")
+    clean_to = normalize_fixed_id(to_id) if to_id else ""
+    clean_local = normalize_fixed_id(local_id) or (friends_store.fixed_id if friends_store else "")
+    is_mine = bool(clean_local and clean_from == clean_local)
+    mention_list = list(mentions or [])
+    tagged_me = bool(clean_local and clean_local in mention_list and not is_mine)
+
+    def _label(fid: str) -> str:
+        return friends_store.display_name(fid) if friends_store else f"User-{fid}"
+
+    if dm:
+        if is_mine:
+            header = f"[{ts}] YOU -> {_label(clean_to)}"
+            kind = "me_dm"
+        else:
+            header = f"[{ts}] {_label(clean_from)} -> YOU"
+            kind = "peer_dm"
+    elif tag_room:
+        header = f"[{ts}] @TAG {_label(clean_from)} -> YOU"
+        kind = "tag"
+    elif is_mine:
+        header = f"[{ts}] YOU -> Room"
+        kind = "me_room"
+    else:
+        tag_mark = " [@YOU]" if tagged_me else ""
+        header = f"[{ts}] {_label(clean_from)} -> Room{tag_mark}"
+        kind = "tag" if tagged_me else "peer_room"
+
+    return {
+        "kind": kind,
+        "header": header,
+        "text": str(text or "").strip(),
+        "from_id": clean_from,
+        "to_id": clean_to,
+        "dm": bool(dm),
+        "tagged_me": tagged_me or bool(tag_room),
+        "line": f"{header}: {str(text or '').strip()}",
+    }
+
+
+def send_windows_notification(title: str, body: str) -> bool:
+    """Post a persistent notification into the Windows 10/11 Notification Center asynchronously."""
+    if not sys.platform.startswith("win"):
+        return False
+    if os.environ.get("WALKIE_DISABLE_TOASTS") == "1":
+        return False
+
+    safe_title = _xml_escape(str(title or "Walkie-Talkie")[:80], {"'": "&apos;", '"': "&quot;"})
+    safe_body = _xml_escape(str(body or "")[:240], {"'": "&apos;", '"': "&quot;"})
+    xml_payload = (
+        '<toast>'
+        '<visual><binding template="ToastGeneric">'
+        f'<text>{safe_title}</text>'
+        f'<text>{safe_body}</text>'
+        '<text placement="attribution">Retro Walkie-Talkie</text>'
+        '</binding></visual>'
+        '<audio src="ms-winsoundevent:Notification.IM"/>'
+        '</toast>'
+    ).replace("'@", "' @")
+
+    ps_script = (
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n"
+        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null\n"
+        "$xmlStr = @'\n"
+        f"{xml_payload}\n"
+        "'@\n"
+        "$doc = New-Object Windows.Data.Xml.Dom.XmlDocument\n"
+        "$doc.LoadXml($xmlStr)\n"
+        "$toast = New-Object Windows.UI.Notifications.ToastNotification $doc\n"
+        '$appId = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe"\n'
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)\n"
+    )
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
+
+    def _dispatch():
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                capture_output=True,
+                timeout=12,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_dispatch, daemon=True).start()
+    return True

@@ -1,3 +1,4 @@
+import os
 import time
 import socket
 import threading
@@ -9,6 +10,7 @@ from walkie_net import (
     DTYPE_BYTES,
     BUFFER_SIZE,
     MAGIC_HEADER,
+    TEXT_HEADER,
     BASE_PORT,
     DEFAULT_RELAY_URL,
     TX_GAIN,
@@ -27,6 +29,15 @@ from walkie_friends import (
     generate_invite_code,
     invite_code_to_channel,
     compute_wire_channel,
+    extract_mentions,
+    format_chat_entry,
+    send_windows_notification,
+)
+from walkie_qr import (
+    encode_qr_matrix,
+    format_friend_qr,
+    parse_friend_qr,
+    decode_qr_image_file,
 )
 
 try:
@@ -46,6 +57,10 @@ try:
         from kivy.core.clipboard import Clipboard
     except Exception:
         Clipboard = None
+    try:
+        from kivy.metrics import dp
+    except Exception:
+        dp = lambda v: v
     HAS_KIVY = True
 except ImportError:
     HAS_KIVY = False
@@ -71,7 +86,7 @@ if HAS_KIVY:
             @java_method('(Landroid/view/View;ILandroid/view/KeyEvent;)Z')
             def onKey(self, view, keyCode, event):
                 try:
-                    if keyCode in [25, 24]:
+                    if keyCode == 24:  # Volume-UP controls transmitter; Volume-DOWN stays Media
                         action = event.getAction()
                         if action == 0:
                             if not self.is_pressed:
@@ -83,6 +98,154 @@ if HAS_KIVY:
                 except Exception as e:
                     print(f"Volume key event error: {e}")
                 return False
+
+        def _configure_media_keys(intercept_vol_up=True):
+            """Keep Android Volume-DOWN on STREAM_MUSIC media stream & Vol-UP for PTT."""
+            try:
+                WalkieActivity = autoclass('org.walkietalkie.pttwalkietalkie.WalkieActivity')
+                WalkieActivity.enableVolumeIntercept(bool(intercept_vol_up))
+            except Exception:
+                pass
+            try:
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                AudioManager = autoclass('android.media.AudioManager')
+                act = PythonActivity.mActivity
+                if act:
+                    act.setVolumeControlStream(AudioManager.STREAM_MUSIC)
+            except Exception as e:
+                print(f"[Audio] Media volume setup skipped: {e}")
+
+        def _get_android_media_vol_percent():
+            """Read current Android Media (STREAM_MUSIC) volume as 0..100%."""
+            try:
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                Context = autoclass('android.content.Context')
+                AudioManager = autoclass('android.media.AudioManager')
+                act = PythonActivity.mActivity
+                if not act:
+                    return None
+                am = act.getSystemService(Context.AUDIO_SERVICE)
+                if not am:
+                    return None
+                max_v = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                cur_v = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+                if max_v <= 0:
+                    return 100
+                return int(round((cur_v / float(max_v)) * 100.0))
+            except Exception:
+                return None
+
+        def _set_android_media_vol_percent(percent, show_ui=True):
+            """Set Android Media (STREAM_MUSIC) system volume directly."""
+            try:
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                Context = autoclass('android.content.Context')
+                AudioManager = autoclass('android.media.AudioManager')
+                act = PythonActivity.mActivity
+                if not act:
+                    return False
+                am = act.getSystemService(Context.AUDIO_SERVICE)
+                if not am:
+                    return False
+                max_v = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                target = max(0, min(max_v, int(round((percent / 100.0) * max_v))))
+                flags = AudioManager.FLAG_SHOW_UI if show_ui else 0
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, target, flags)
+                return True
+            except Exception:
+                return False
+
+        _NOTIF_SEQ = [2000]
+
+        def _next_notif_id():
+            _NOTIF_SEQ[0] += 1
+            return _NOTIF_SEQ[0]
+
+        def _send_android_notification(title, body, notif_id=None):
+            """Fire an expandable Android notification banner in the Notification Drawer (Android 5-17+)."""
+            try:
+                PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                Context = autoclass('android.content.Context')
+                Intent = autoclass('android.content.Intent')
+                PendingIntent = autoclass('android.app.PendingIntent')
+                NotificationManager = autoclass('android.app.NotificationManager')
+                NotificationBuilder = autoclass('android.app.Notification$Builder')
+                BigTextStyle = autoclass('android.app.Notification$BigTextStyle')
+                RingtoneManager = autoclass('android.media.RingtoneManager')
+                BuildVersion = autoclass('android.os.Build$VERSION')
+                JString = autoclass('java.lang.String')
+
+                activity = PythonActivity.mActivity
+                if not activity:
+                    return
+                ctx = activity.getApplicationContext()
+                nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE)
+                if not nm:
+                    return
+
+                sdk = BuildVersion.SDK_INT
+                channel_id = "walkie_tags_ch"
+                sound_uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                if sdk >= 26:
+                    NotificationChannel = autoclass('android.app.NotificationChannel')
+                    AudioAttributesBuilder = autoclass('android.media.AudioAttributes$Builder')
+                    AudioAttributes = autoclass('android.media.AudioAttributes')
+                    ch = NotificationChannel(
+                        JString(channel_id),
+                        JString("Walkie Tags & Invites"),
+                        NotificationManager.IMPORTANCE_HIGH,
+                    )
+                    ch.enableVibration(True)
+                    attrs = (
+                        AudioAttributesBuilder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                    )
+                    ch.setSound(sound_uri, attrs)
+                    nm.createNotificationChannel(ch)
+                    builder = NotificationBuilder(ctx, JString(channel_id))
+                else:
+                    builder = NotificationBuilder(ctx)
+                    builder.setPriority(1)
+                    builder.setSound(sound_uri)
+
+                launch_intent = Intent(ctx, activity.getClass())
+                launch_intent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                flags = PendingIntent.FLAG_UPDATE_CURRENT
+                if sdk >= 23:
+                    flags |= PendingIntent.FLAG_IMMUTABLE
+                pi = PendingIntent.getActivity(ctx, 0, launch_intent, flags)
+
+                app_info = ctx.getApplicationInfo()
+                small_icon = getattr(app_info, "icon", 0) or 17301659
+                clean_title = str(title)[:64]
+                clean_body = str(body)[:240]
+                builder.setSmallIcon(int(small_icon))
+                builder.setContentTitle(JString(clean_title))
+                builder.setContentText(JString(clean_body))
+                builder.setStyle(BigTextStyle().bigText(JString(clean_body)))
+                builder.setWhen(int(time.time() * 1000))
+                builder.setShowWhen(True)
+                builder.setAutoCancel(True)
+                builder.setContentIntent(pi)
+                nid = _next_notif_id() if notif_id is None else int(notif_id)
+                nm.notify(nid, builder.build())
+            except Exception as e:
+                print(f"[Notify] Android notification skipped: {e}")
+
+    else:
+        def _configure_media_keys(intercept_vol_up=True):
+            pass
+
+        def _get_android_media_vol_percent():
+            return None
+
+        def _set_android_media_vol_percent(percent, show_ui=True):
+            return False
+
+        def _send_android_notification(title, body, notif_id=None):
+            send_windows_notification(title, body)
 
     # Color Palette matching the hardware retro walkie-talkie
     COLOR_BG = (0.07, 0.07, 0.09, 1)          # Dark chassis #121317
@@ -479,9 +642,10 @@ if HAS_KIVY:
             self._rx_queue.push(packet)
 
     class GroupReceiver(BaseReceiver):
-        """Listens for LAN UDP broadcast audio packets and plays them."""
-        def __init__(self, device_id, on_speaker_detected, is_rx_muted=None):
+        """Listens for LAN UDP broadcast audio and chat packets."""
+        def __init__(self, device_id, on_speaker_detected, is_rx_muted=None, on_text_packet=None):
             super().__init__(device_id, on_speaker_detected, is_rx_muted=is_rx_muted)
+            self.on_text_packet = on_text_packet
             self.thread = None
             self.sock = None
 
@@ -519,9 +683,13 @@ if HAS_KIVY:
             try:
                 while self.running:
                     try:
-                        packet, _ = self.sock.recvfrom(BUFFER_SIZE + 64)
+                        packet, _ = self.sock.recvfrom(max(BUFFER_SIZE + 64, 2048))
                     except Exception:
                         break
+                    if packet and len(packet) >= 9 and packet[:4] == TEXT_HEADER:
+                        if self.on_text_packet:
+                            self.on_text_packet(packet)
+                        continue
                     self._play_packet(packet)
             finally:
                 self._stop_player()
@@ -549,6 +717,38 @@ if HAS_KIVY:
                         radius=[2]
                     )
 
+    class QrCodeWidget(Widget):
+        """Renders a crisp white-bordered QR code matrix on a Kivy canvas."""
+        def __init__(self, qr_text, **kwargs):
+            super().__init__(**kwargs)
+            self.matrix = encode_qr_matrix(qr_text)
+            self.bind(pos=self.redraw, size=self.redraw)
+
+        def redraw(self, *args):
+            self.canvas.clear()
+            n = len(self.matrix)
+            quiet = 4
+            total = n + quiet * 2
+            side = min(self.width, self.height)
+            if side <= 0 or total <= 0:
+                return
+            cell = side / float(total)
+            x0 = self.x + (self.width - side) / 2.0
+            y0 = self.y + (self.height - side) / 2.0
+            with self.canvas:
+                Color(1, 1, 1, 1)
+                Rectangle(pos=(x0, y0), size=(side, side))
+                Color(0.04, 0.04, 0.06, 1)
+                for r in range(n):
+                    for c in range(n):
+                        if self.matrix[r][c]:
+                            ry = (n - 1 - r) + quiet
+                            cx = c + quiet
+                            Rectangle(
+                                pos=(x0 + cx * cell, y0 + ry * cell),
+                                size=(cell + 0.5, cell + 0.5),
+                            )
+
     class WalkieTalkieApp(App):
         def build(self):
             self.title = "Retro Walkie-Talkie"
@@ -571,6 +771,17 @@ if HAS_KIVY:
             self._friends_popup_status = None
             self._invite_code_input = None
             self._invite_popup = None
+            self.chat_history = []
+            self.chat_unread = 0
+            self.chat_target_id = ""
+            self._chat_popup = None
+            self._chat_box = None
+            self._chat_scroll = None
+            self._chat_input = None
+            self._chat_target_btn = None
+            self._tag_cycle_idx = 0
+            self._qr_popup = None
+            self._qr_poll_event = None
 
             # Network state
             self.net_mode = "lan"
@@ -584,7 +795,11 @@ if HAS_KIVY:
 
             # Full-duplex Transmitters / Receivers (always listens even while transmitting)
             self.lan_transmitter = GroupTransmitter(self.device_id, on_error=self._handle_tx_error)
-            self.lan_receiver = GroupReceiver(self.device_id, self.handle_speaker_detected)
+            self.lan_receiver = GroupReceiver(
+                self.device_id,
+                self.handle_speaker_detected,
+                on_text_packet=lambda pkt: Clock.schedule_once(lambda dt, p=pkt: self._on_lan_text_packet(p), 0),
+            )
             self.lan_receiver.set_volume(self.volume_steps[self.vol_index])
 
             self.cloud_transmitter = CloudTransmitter(
@@ -593,19 +808,26 @@ if HAS_KIVY:
             self.cloud_receiver = CloudReceiver(self.device_id, self.handle_speaker_detected)
             self.cloud_receiver.set_volume(self.volume_steps[self.vol_index])
 
-            # Android Runtime Permissions and Hardware Interceptions
+            # Android Runtime Permissions & Media Volume Routing (leave Vol Up/Down for Media)
             self._walkie_activity_cls = None
             self._vol_pressed_keys = set()
             if platform == 'android':
                 try:
                     from android.permissions import request_permissions, Permission
-                    request_permissions([
+                    perms = [
                         Permission.RECORD_AUDIO,
                         Permission.INTERNET,
                         Permission.ACCESS_NETWORK_STATE,
                         'android.permission.CHANGE_WIFI_MULTICAST_STATE',
-                        'android.permission.ACCESS_WIFI_STATE'
-                    ])
+                        'android.permission.ACCESS_WIFI_STATE',
+                    ]
+                    try:
+                        BuildVersion = autoclass('android.os.Build$VERSION')
+                        if BuildVersion.SDK_INT >= 33:
+                            perms.append('android.permission.POST_NOTIFICATIONS')
+                    except Exception:
+                        pass
+                    request_permissions(perms)
                 except Exception as e:
                     print(f"Permissions request error: {e}")
                 try:
@@ -618,7 +840,8 @@ if HAS_KIVY:
                 except Exception as e:
                     print(f"MulticastLock error: {e}")
 
-                Clock.schedule_once(lambda dt: self.attach_android_volume_listener(), 0.5)
+                Clock.schedule_once(lambda dt: self.attach_android_volume_listener(), 0.3)
+                Clock.schedule_once(lambda dt: self._sync_android_media_vol_ui(), 0.5)
 
             Window.bind(on_key_down=self.on_desktop_key_down, on_key_up=self.on_desktop_key_up)
 
@@ -746,28 +969,37 @@ if HAS_KIVY:
             net_bar.add_widget(self.relay_input)
             root.add_widget(net_bar)
 
-            # 3b. Friends & Private Invite Room Bar
-            social_bar = BoxLayout(orientation='horizontal', spacing=8, size_hint_y=0.065)
+            # 3b. Friends, Chat & Private Invite Room Bar
+            social_bar = BoxLayout(orientation='horizontal', spacing=8, size_hint_y=0.07)
             self.friends_btn = Button(
-                text="FRIENDS & INVITE (0)", font_size='12sp', bold=True,
+                text="FRIENDS (0)", font_size='12sp', bold=True,
                 background_color=(0.16, 0.24, 0.36, 1), color=(1, 1, 1, 1),
-                size_hint_x=0.54
+                size_hint_x=0.36
             )
             self.friends_btn.bind(on_release=lambda *a: self.open_friends_popup())
             social_bar.add_widget(self.friends_btn)
 
+            self.chat_btn = Button(
+                text="CHAT (0)", font_size='12sp', bold=True,
+                background_color=(0.14, 0.32, 0.30, 1), color=(1, 1, 1, 1),
+                size_hint_x=0.34
+            )
+            self.chat_btn.bind(on_release=lambda *a: self.open_chat_popup())
+            social_bar.add_widget(self.chat_btn)
+
             self.room_btn = Button(
-                text="ROOM: PUBLIC CH", font_size='12sp', bold=True,
+                text="ROOM: PUB", font_size='12sp', bold=True,
                 background_color=(0.18, 0.20, 0.25, 1), color=(0.85, 0.95, 0.85, 1),
-                size_hint_x=0.46
+                size_hint_x=0.30
             )
             self.room_btn.bind(on_release=lambda *a: self._on_room_btn())
             social_bar.add_widget(self.room_btn)
             root.add_widget(social_bar)
             self._update_friends_btn_label()
+            self._update_chat_btn_label()
 
             # 4. Four Round Hardware Controls (+, ▲, ▼, PWR)
-            btn_row = BoxLayout(orientation='horizontal', spacing=15, size_hint_y=0.095)
+            btn_row = BoxLayout(orientation='horizontal', spacing=15, size_hint_y=0.09)
             btn_row.add_widget(Widget(size_hint_x=0.05))
 
             btn_plus = Button(text="+", font_size='22sp', bold=True,
@@ -796,7 +1028,7 @@ if HAS_KIVY:
             # 5. Large Capsule PTT Button (Tap-to-Toggle Full-Duplex)
             ptt_container = BoxLayout(size_hint_y=0.195, padding=[10, 5, 10, 5])
             self.ptt_btn = Button(
-                text="( )  TAP TO TALK & LISTEN  ( )\n[size=12sp](Tap Button or Volume Key — Stays Active Until Tapped)[/size]",
+                text="( )  TAP TO TALK & LISTEN  ( )\n[size=12sp](Tap Button or Vol-UP — Vol-DOWN controls Media)[/size]",
                 markup=True,
                 bold=True,
                 font_size='15sp',
@@ -833,15 +1065,15 @@ if HAS_KIVY:
             return root
 
         def attach_android_volume_listener(self):
-            """Enable native WalkieActivity volume-key interception (zero cross-thread JNI callbacks)."""
+            """Enable WalkieActivity Volume-UP interception (Volume-DOWN stays on Media Volume)."""
             if platform != 'android':
                 return
+            _configure_media_keys(intercept_vol_up=True)
             try:
                 WalkieActivity = autoclass('org.walkietalkie.pttwalkietalkie.WalkieActivity')
-                WalkieActivity.enableVolumeIntercept(True)
                 self._walkie_activity_cls = WalkieActivity
                 Clock.schedule_interval(self._poll_walkie_volume_keys, 0.04)
-                print("[+] WalkieActivity volume-button polling enabled!")
+                print("[+] WalkieActivity Volume-UP PTT polling enabled!")
                 return
             except Exception as inner_e:
                 print(f"[!] WalkieActivity hook fallback: {inner_e}")
@@ -881,7 +1113,7 @@ if HAS_KIVY:
                         break
                     action = (ev >> 8) & 0xFF
                     key_code = ev & 0xFF
-                    if action == 0 and key_code in (25, 24):
+                    if action == 0 and key_code == 24:
                         was_empty = len(self._vol_pressed_keys) == 0
                         self._vol_pressed_keys.add(key_code)
                         if was_empty:
@@ -896,9 +1128,23 @@ if HAS_KIVY:
                 instance.x + 2, instance.y + 2, instance.width - 4, instance.height - 4, 22
             ]
 
+        def _sync_android_media_vol_ui(self):
+            """Keep software VOL button synced with Android STREAM_MUSIC Media Volume."""
+            pct = _get_android_media_vol_percent()
+            if pct is None:
+                return
+            self.lan_receiver.set_volume(100 if pct > 0 else 0)
+            self.cloud_receiver.set_volume(100 if pct > 0 else 0)
+            self.vol_btn.text = f"[b]VOL {pct}%[/b] (tap)" if pct > 0 else "[b]MUTE[/b] (tap)"
+            self.vol_index = min(
+                range(len(self.volume_steps)),
+                key=lambda i: abs(self.volume_steps[i] - pct),
+            )
+
         def refresh_telemetry(self, dt):
             self.battery_label.text = f"BAT {get_actual_battery()}%"
             self.wifi_label.text = get_actual_wifi_bars()
+            self._sync_android_media_vol_ui()
             self._presence_tick = (self._presence_tick + 1) % 3
             if self._presence_tick == 0:
                 self._request_presence()
@@ -906,6 +1152,18 @@ if HAS_KIVY:
         def cycle_volume(self, *args):
             self.vol_index = (self.vol_index + 1) % len(self.volume_steps)
             vol = self.volume_steps[self.vol_index]
+            if _set_android_media_vol_percent(vol, show_ui=True):
+                actual = _get_android_media_vol_percent()
+                shown = vol if actual is None else actual
+                self.lan_receiver.set_volume(100 if shown > 0 else 0)
+                self.cloud_receiver.set_volume(100 if shown > 0 else 0)
+                if shown > 0:
+                    self.vol_btn.text = f"[b]VOL {shown}%[/b] (tap)"
+                    self.lcd_status.text = f"Media Volume: {shown}%"
+                else:
+                    self.vol_btn.text = "[b]MUTE[/b] (tap)"
+                    self.lcd_status.text = "Media Audio Muted"
+                return
             self.lan_receiver.set_volume(vol)
             self.cloud_receiver.set_volume(vol)
             if vol > 0:
@@ -1052,6 +1310,17 @@ if HAS_KIVY:
                         )
                     elif mtype in ("invite_status", "invite_reply"):
                         Clock.schedule_once(lambda dt, m=msg: self._on_invite_feedback(m), 0)
+                    elif mtype == "chat":
+                        is_dm = bool(msg.get("dm"))
+                        if is_dm or (
+                            msg.get("channel") == self._wire_channel()
+                            and msg.get("invite_code", "") == self.active_invite_code
+                        ):
+                            Clock.schedule_once(lambda dt, m=msg: self._on_cloud_chat(m), 0)
+                    elif mtype == "tag_alert":
+                        Clock.schedule_once(lambda dt, m=msg: self._on_cloud_tag_alert(m), 0)
+                    elif mtype == "chat_status":
+                        Clock.schedule_once(lambda dt, m=msg: self._on_chat_status(m), 0)
                     elif mtype == "info":
                         txt = msg.get("message", "")
                         Clock.schedule_once(lambda dt, t=txt: setattr(self.lcd_status, 'text', t), 0)
@@ -1128,9 +1397,276 @@ if HAS_KIVY:
             total = len(self.friends_store.list_friends())
             online = len(self.online_friends)
             if total and self.net_mode == "cloud":
-                self.friends_btn.text = f"FRIENDS ({online}/{total} ON)"
+                self.friends_btn.text = f"FRIENDS ({online}/{total})"
             else:
-                self.friends_btn.text = f"FRIENDS & INVITE ({total})"
+                self.friends_btn.text = f"FRIENDS ({total})"
+
+        def _update_chat_btn_label(self):
+            if self.chat_unread > 0:
+                self.chat_btn.text = f"CHAT ({self.chat_unread} NEW)"
+                self.chat_btn.background_color = (0.72, 0.42, 0.05, 1)
+            else:
+                self.chat_btn.text = f"CHAT ({len(self.chat_history)})"
+                self.chat_btn.background_color = (0.14, 0.32, 0.30, 1)
+
+        def _append_chat_entry(self, entry, incoming=False):
+            self.chat_history.append(entry)
+            if len(self.chat_history) > 120:
+                self.chat_history = self.chat_history[-120:]
+            if incoming and not self._chat_popup:
+                self.chat_unread += 1
+            self._update_chat_btn_label()
+            if self._chat_popup:
+                self._refresh_chat_rows()
+
+        def _on_cloud_chat(self, msg):
+            entry = format_chat_entry(
+                from_id=msg.get("from", ""),
+                text=msg.get("text", ""),
+                to_id=msg.get("to", ""),
+                dm=bool(msg.get("dm")),
+                local_id=self.fixed_id,
+                friends_store=self.friends_store,
+                mentions=msg.get("mentions"),
+            )
+            self._append_chat_entry(entry, incoming=True)
+            who = self.friends_store.display_name(msg.get("from", ""))
+            if entry["dm"] or entry["tagged_me"]:
+                if not msg.get("from_invite"):
+                    _send_android_notification(
+                        f"@{who}" if entry["tagged_me"] else f"DM from {who}",
+                        entry["text"],
+                    )
+                self.lcd_status.text = f"@TAG {who}: {entry['text'][:24]}"
+            elif not self.is_transmitting:
+                self.lcd_status.text = f"CHAT {who}: {entry['text'][:24]}"
+
+        def _on_cloud_tag_alert(self, msg):
+            room_tag = msg.get("invite_code") or f"CH {msg.get('channel', 1)}"
+            entry = format_chat_entry(
+                from_id=msg.get("from", ""),
+                text=msg.get("text", ""),
+                local_id=self.fixed_id,
+                friends_store=self.friends_store,
+                mentions=[self.fixed_id],
+                tag_room=room_tag,
+            )
+            self._append_chat_entry(entry, incoming=True)
+            who = self.friends_store.display_name(msg.get("from", ""))
+            _send_android_notification(f"@{who} tagged you ({room_tag})", entry["text"])
+            self.lcd_status.text = f"@TAG from {who}: {entry['text'][:22]}"
+
+        def _on_chat_status(self, msg):
+            if not msg.get("ok"):
+                who = self.friends_store.display_name(msg.get("to", ""))
+                self.lcd_status.text = f"{who} is offline"
+
+        def _on_lan_text_packet(self, packet):
+            try:
+                if len(packet) < 9 or packet[:4] != TEXT_HEADER:
+                    return
+                if packet[4:8] == self.device_id or packet[8] != self._wire_channel():
+                    return
+                payload = json.loads(packet[9:].decode('utf-8'))
+                to_id = normalize_fixed_id(payload.get("to", ""))
+                if to_id and to_id != self.fixed_id:
+                    return
+                from_id = packet[4:8].decode('ascii', errors='ignore')
+                entry = format_chat_entry(
+                    from_id=from_id,
+                    text=payload.get("text", ""),
+                    to_id=to_id,
+                    dm=bool(to_id),
+                    local_id=self.fixed_id,
+                    friends_store=self.friends_store,
+                    mentions=payload.get("mentions"),
+                )
+                inv_code = normalize_invite_code(payload.get("invite_code", ""))
+                if inv_code:
+                    self._show_incoming_invite_popup(from_id, inv_code, packet[8])
+                    return
+                self._append_chat_entry(entry, incoming=True)
+                who = self.friends_store.display_name(from_id)
+                if entry["dm"] or entry["tagged_me"]:
+                    _send_android_notification(f"@{who}", entry["text"])
+                self.lcd_status.text = f"LAN Chat {who}: {entry['text'][:22]}"
+            except Exception:
+                pass
+
+        def _chat_target_label(self):
+            if not self.chat_target_id:
+                return f"To: {self._current_room_label()}"
+            return f"DM: {self.friends_store.display_name(self.chat_target_id)}"
+
+        def _cycle_chat_target(self):
+            ids = [""] + self.friends_store.friend_ids()
+            try:
+                idx = ids.index(self.chat_target_id)
+                self.chat_target_id = ids[(idx + 1) % len(ids)]
+            except ValueError:
+                self.chat_target_id = ""
+            if self._chat_target_btn:
+                self._chat_target_btn.text = self._chat_target_label()
+
+        def _insert_tag_into_chat(self):
+            friends = self.friends_store.list_friends()
+            if not friends:
+                self.lcd_status.text = "Add a friend first to @tag"
+                return
+            entry = friends[self._tag_cycle_idx % len(friends)]
+            self._tag_cycle_idx += 1
+            if self._chat_input is not None:
+                cur = self._chat_input.text
+                sep = "" if (not cur or cur.endswith(" ")) else " "
+                self._chat_input.text = f"{cur}{sep}@{entry['id']} "
+
+        def send_chat_message(self, raw_text):
+            text = (raw_text or "").strip()[:400]
+            if not text:
+                return
+            mentions = extract_mentions(text, self.friends_store.list_friends())
+            dm = bool(self.chat_target_id)
+            entry = format_chat_entry(
+                from_id=self.fixed_id,
+                text=text,
+                to_id=self.chat_target_id,
+                dm=dm,
+                local_id=self.fixed_id,
+                friends_store=self.friends_store,
+                mentions=mentions,
+            )
+            self._append_chat_entry(entry, incoming=False)
+            if self._chat_input is not None:
+                self._chat_input.text = ""
+            if self.net_mode == "cloud":
+                self._send_cloud_json({
+                    "type": "chat",
+                    "from": self.fixed_id,
+                    "device_id": self.fixed_id,
+                    "to": self.chat_target_id,
+                    "channel": self._wire_channel(),
+                    "invite_code": self.active_invite_code,
+                    "text": text,
+                    "mentions": mentions,
+                })
+            else:
+                wire_ch = self._wire_channel()
+                body = json.dumps({
+                    "text": text,
+                    "to": self.chat_target_id,
+                    "mentions": mentions,
+                }).encode('utf-8')
+                pkt = TEXT_HEADER + self.device_id + bytes([wire_ch]) + body
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                try:
+                    for addr, p in get_broadcast_targets(BASE_PORT + wire_ch):
+                        try:
+                            sock.sendto(pkt, (addr, p))
+                        except Exception:
+                            pass
+                finally:
+                    sock.close()
+
+        def open_chat_popup(self):
+            self.chat_unread = 0
+            self._update_chat_btn_label()
+            if self._chat_popup:
+                self._refresh_chat_rows()
+                return
+            box = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(12))
+
+            top_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+            self._chat_target_btn = Button(
+                text=self._chat_target_label(), font_size='13sp', bold=True,
+                size_hint_x=0.66, background_color=(0.18, 0.34, 0.50, 1)
+            )
+            self._chat_target_btn.bind(on_release=lambda *a: self._cycle_chat_target())
+            btn_tag = Button(
+                text="@Tag", font_size='13sp', bold=True,
+                size_hint_x=0.34, background_color=(0.62, 0.38, 0.08, 1)
+            )
+            btn_tag.bind(on_release=lambda *a: self._insert_tag_into_chat())
+            top_row.add_widget(self._chat_target_btn)
+            top_row.add_widget(btn_tag)
+            box.add_widget(top_row)
+
+            self._chat_scroll = ScrollView(size_hint_y=1.0)
+            self._chat_box = BoxLayout(orientation='vertical', spacing=dp(6), size_hint_y=None, padding=[dp(4), dp(4)])
+            self._chat_box.bind(minimum_height=self._chat_box.setter('height'))
+            self._chat_scroll.add_widget(self._chat_box)
+            box.add_widget(self._chat_scroll)
+
+            send_row = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(8))
+            self._chat_input = TextInput(
+                hint_text="Type message or @ID...", multiline=False, font_size='14sp', size_hint_x=0.72
+            )
+            self._chat_input.bind(on_text_validate=lambda *a: self.send_chat_message(self._chat_input.text))
+            btn_send = Button(
+                text="SEND", font_size='14sp', bold=True,
+                size_hint_x=0.28, background_color=(0.12, 0.56, 0.25, 1)
+            )
+            btn_send.bind(on_release=lambda *a: self.send_chat_message(self._chat_input.text))
+            send_row.add_widget(self._chat_input)
+            send_row.add_widget(btn_send)
+            box.add_widget(send_row)
+
+            btn_close = Button(
+                text="Close Chat", size_hint_y=None, height=dp(44), font_size='14sp',
+                background_color=(0.30, 0.32, 0.38, 1)
+            )
+            box.add_widget(btn_close)
+
+            popup = Popup(title="Walkie Chat & Direct Messages", content=box, size_hint=(0.95, 0.90))
+            btn_close.bind(on_release=lambda *a: popup.dismiss())
+            popup.bind(on_dismiss=lambda *a: self._clear_chat_popup_refs())
+            self._chat_popup = popup
+            self._refresh_chat_rows()
+            popup.open()
+
+        def _clear_chat_popup_refs(self):
+            self._chat_popup = None
+            self._chat_box = None
+            self._chat_scroll = None
+            self._chat_input = None
+            self._chat_target_btn = None
+
+        def _refresh_chat_rows(self):
+            if not self._chat_box:
+                return
+            self._chat_box.clear_widgets()
+            if not self.chat_history:
+                empty = Label(
+                    text="No messages yet.\nSend a room chat, DM a friend, or use @FriendID!",
+                    size_hint_y=None, height=dp(60), halign='center', font_size='13sp'
+                )
+                self._chat_box.add_widget(empty)
+                return
+            colors = {
+                "me_room": (0.45, 0.95, 0.55, 1),
+                "me_dm": (0.45, 0.95, 0.85, 1),
+                "peer_room": (0.90, 0.92, 0.96, 1),
+                "peer_dm": (0.65, 0.85, 1.0, 1),
+                "tag": (1.0, 0.72, 0.22, 1),
+            }
+            for item in self.chat_history:
+                is_mine = item["kind"].startswith("me_")
+                lbl = Label(
+                    text=item["line"],
+                    color=colors.get(item["kind"], (1, 1, 1, 1)),
+                    halign='right' if is_mine else 'left',
+                    valign='middle',
+                    font_size='13sp',
+                    size_hint_y=None,
+                    height=dp(36),
+                )
+                lbl.bind(
+                    width=lambda inst, w: setattr(inst, 'text_size', (max(100, w - dp(12)), None)),
+                    texture_size=lambda inst, sz: setattr(inst, 'height', max(dp(34), sz[1] + dp(10))),
+                )
+                self._chat_box.add_widget(lbl)
+            if self._chat_scroll:
+                self._chat_scroll.scroll_y = 0
 
         def copy_fixed_id(self):
             msg = f"Your Fixed ID: {self.fixed_id}"
@@ -1223,17 +1759,17 @@ if HAS_KIVY:
                 self.mode_btn.text = "Public  [b]INVITE[/b]"
                 self.channel_title.text = f"INV CODE: {self.active_invite_code}"
                 self.hashtag_label.text = "#InviteRoom"
-                self.room_btn.text = f"EXIT INV: {self.active_invite_code}"
+                self.room_btn.text = f"EXIT: {self.active_invite_code}"
             elif self.is_private_mode:
                 self.mode_btn.text = "Public  [b]PRIVATE[/b]"
                 self.channel_title.text = f"PVT CH {self.current_channel} / {self.total_channels}"
                 self.hashtag_label.text = "#MyFamily (Isolated)"
-                self.room_btn.text = "ROOM: PRIVATE"
+                self.room_btn.text = "ROOM: PVT"
             else:
                 self.mode_btn.text = "[b]PUBLIC[/b]  Private"
                 self.channel_title.text = f"CH {self.current_channel} / {self.total_channels}"
                 self.hashtag_label.text = "#MainSquad"
-                self.room_btn.text = "ROOM: PUBLIC CH"
+                self.room_btn.text = "ROOM: PUB"
             if status_msg:
                 self.lcd_status.text = status_msg
             else:
@@ -1244,59 +1780,87 @@ if HAS_KIVY:
                 self._request_presence()
                 self._refresh_friends_rows()
                 return
-            box = BoxLayout(orientation='vertical', spacing=8, padding=8)
+            box = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(12))
 
-            id_row = BoxLayout(size_hint_y=None, height=40, spacing=6)
-            id_row.add_widget(Label(text=f"My Fixed ID: [b]{self.fixed_id}[/b]", markup=True, font_size='14sp'))
-            btn_copy = Button(text="Copy ID", size_hint_x=0.35, background_color=(0.15, 0.35, 0.55, 1))
+            id_row = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+            id_row.add_widget(Label(
+                text=f"ID: [b]{self.fixed_id}[/b]", markup=True, font_size='15sp', size_hint_x=0.38
+            ))
+            btn_copy = Button(
+                text="Copy ID", size_hint_x=0.31, font_size='13sp', bold=True,
+                background_color=(0.15, 0.38, 0.62, 1)
+            )
+            btn_my_qr = Button(
+                text="My QR", size_hint_x=0.31, font_size='13sp', bold=True,
+                background_color=(0.14, 0.52, 0.36, 1)
+            )
             btn_copy.bind(on_release=lambda *a: self.copy_fixed_id())
+            btn_my_qr.bind(on_release=lambda *a: self.open_my_qr_popup())
             id_row.add_widget(btn_copy)
+            id_row.add_widget(btn_my_qr)
             box.add_widget(id_row)
 
-            code_row = BoxLayout(size_hint_y=None, height=42, spacing=6)
-            self._invite_code_input = TextInput(
-                text=self.active_invite_code, hint_text="Invite Code", multiline=False, font_size='13sp'
+            qr_scan_btn = Button(
+                text="Scan Friend's QR Code to Add",
+                size_hint_y=None, height=dp(46), font_size='14sp', bold=True,
+                background_color=(0.10, 0.45, 0.72, 1)
             )
-            code_row.add_widget(self._invite_code_input)
-            btn_new = Button(text="New", size_hint_x=0.22, background_color=(0.65, 0.38, 0.05, 1))
-            btn_join = Button(text="Join", size_hint_x=0.22, background_color=(0.1, 0.5, 0.2, 1))
-            btn_pub = Button(text="Public", size_hint_x=0.22, background_color=(0.25, 0.28, 0.35, 1))
+            qr_scan_btn.bind(on_release=lambda *a: self.start_qr_friend_scan())
+            box.add_widget(qr_scan_btn)
+
+            self._invite_code_input = TextInput(
+                text=self.active_invite_code, hint_text="Private Room Invite Code (optional)",
+                multiline=False, font_size='14sp', size_hint_y=None, height=dp(44)
+            )
+            box.add_widget(self._invite_code_input)
+
+            code_btns = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(10))
+            btn_new = Button(text="New Code", font_size='13sp', bold=True, background_color=(0.68, 0.40, 0.06, 1))
+            btn_join = Button(text="Join Code", font_size='13sp', bold=True, background_color=(0.12, 0.52, 0.24, 1))
+            btn_pub = Button(text="Public CH", font_size='13sp', bold=True, background_color=(0.28, 0.32, 0.40, 1))
             btn_new.bind(on_release=lambda *a: self._create_new_invite_code())
             btn_join.bind(on_release=lambda *a: self._join_typed_invite_code())
             btn_pub.bind(on_release=lambda *a: self._leave_from_popup())
-            code_row.add_widget(btn_new)
-            code_row.add_widget(btn_join)
-            code_row.add_widget(btn_pub)
-            box.add_widget(code_row)
+            code_btns.add_widget(btn_new)
+            code_btns.add_widget(btn_join)
+            code_btns.add_widget(btn_pub)
+            box.add_widget(code_btns)
 
-            add_row = BoxLayout(size_hint_y=None, height=42, spacing=6)
-            fid_in = TextInput(hint_text="Friend ID (4ch)", multiline=False, size_hint_x=0.36, font_size='13sp')
-            fname_in = TextInput(hint_text="Name (opt)", multiline=False, size_hint_x=0.34, font_size='13sp')
-            btn_save = Button(text="+Add", size_hint_x=0.15, background_color=(0.15, 0.45, 0.25, 1))
-            btn_inv = Button(text="Invite", size_hint_x=0.15, background_color=(0.1, 0.35, 0.7, 1))
+            add_inputs = BoxLayout(size_hint_y=None, height=dp(44), spacing=dp(8))
+            fid_in = TextInput(hint_text="Friend ID (4ch)", multiline=False, size_hint_x=0.42, font_size='14sp')
+            fname_in = TextInput(hint_text="Name (optional)", multiline=False, size_hint_x=0.58, font_size='14sp')
+            add_inputs.add_widget(fid_in)
+            add_inputs.add_widget(fname_in)
+            box.add_widget(add_inputs)
+
+            add_btns = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(10))
+            btn_save = Button(text="+ Save Friend", font_size='13sp', bold=True, background_color=(0.15, 0.48, 0.26, 1))
+            btn_inv = Button(text="@Tag / Invite", font_size='13sp', bold=True, background_color=(0.12, 0.38, 0.74, 1))
             btn_save.bind(on_release=lambda *a: self._add_friend_from_inputs(fid_in, fname_in, invite=False))
             btn_inv.bind(on_release=lambda *a: self._add_friend_from_inputs(fid_in, fname_in, invite=True))
-            add_row.add_widget(fid_in)
-            add_row.add_widget(fname_in)
-            add_row.add_widget(btn_save)
-            add_row.add_widget(btn_inv)
-            box.add_widget(add_row)
+            add_btns.add_widget(btn_save)
+            add_btns.add_widget(btn_inv)
+            box.add_widget(add_btns)
 
             scroll = ScrollView(size_hint_y=1.0)
-            self._friends_list_box = BoxLayout(orientation='vertical', spacing=6, size_hint_y=None)
+            self._friends_list_box = BoxLayout(orientation='vertical', spacing=dp(8), size_hint_y=None)
             self._friends_list_box.bind(minimum_height=self._friends_list_box.setter('height'))
             scroll.add_widget(self._friends_list_box)
             box.add_widget(scroll)
 
             self._friends_popup_status = Label(
-                text="Invite a friend ID to talk privately", size_hint_y=None, height=28, font_size='12sp'
+                text="Tap @Invite to ping a friend's phone like Discord!",
+                size_hint_y=None, height=dp(30), font_size='12sp'
             )
             box.add_widget(self._friends_popup_status)
 
-            btn_close = Button(text="Close", size_hint_y=None, height=42, background_color=(0.3, 0.32, 0.38, 1))
+            btn_close = Button(
+                text="Close", size_hint_y=None, height=dp(48), font_size='14sp', bold=True,
+                background_color=(0.30, 0.32, 0.38, 1)
+            )
             box.add_widget(btn_close)
 
-            popup = Popup(title="Friends & Private Invites", content=box, size_hint=(0.94, 0.88))
+            popup = Popup(title="Friends & Private Invites", content=box, size_hint=(0.95, 0.90))
             btn_close.bind(on_release=lambda *a: popup.dismiss())
             popup.bind(on_dismiss=lambda *a: self._clear_friends_popup_refs())
             self._friends_popup = popup
@@ -1310,6 +1874,444 @@ if HAS_KIVY:
             self._friends_popup_status = None
             self._invite_code_input = None
 
+        def open_my_qr_popup(self):
+            if self._qr_popup:
+                self._qr_popup.dismiss()
+            payload = format_friend_qr(self.fixed_id)
+            box = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(14))
+            qr_w = QrCodeWidget(payload, size_hint=(1, 1))
+            box.add_widget(qr_w)
+            lbl = Label(
+                text=f"My Fixed ID: [b]{self.fixed_id}[/b]\nLet your friend scan this QR code",
+                markup=True, halign='center', size_hint_y=None, height=dp(46), font_size='14sp'
+            )
+            box.add_widget(lbl)
+            btn_close = Button(
+                text="Close QR", size_hint_y=None, height=dp(46), font_size='14sp', bold=True,
+                background_color=(0.30, 0.32, 0.38, 1)
+            )
+            box.add_widget(btn_close)
+            popup = Popup(title=f"My Walkie QR ({self.fixed_id})", content=box, size_hint=(0.90, 0.72))
+            btn_close.bind(on_release=lambda *a: popup.dismiss())
+            popup.bind(on_dismiss=lambda *a, p=popup: setattr(self, '_qr_popup', None) if self._qr_popup is p else None)
+            self._qr_popup = popup
+            popup.open()
+
+        def start_qr_friend_scan(self):
+            if platform == 'android':
+                try:
+                    from android.permissions import request_permissions, Permission, check_permission
+                    if not check_permission(Permission.CAMERA):
+                        def _on_perm(perms, grants):
+                            if grants and all(grants):
+                                Clock.schedule_once(lambda dt: self._launch_android_qr_scanner() or self.open_qr_import_popup(), 0)
+                            else:
+                                Clock.schedule_once(lambda dt: self._set_qr_status("Camera permission needed for QR scan"), 0)
+                        request_permissions([Permission.CAMERA], _on_perm)
+                        return
+                except Exception:
+                    pass
+                if self._launch_android_qr_scanner():
+                    return
+            self.open_qr_import_popup()
+
+        def _launch_android_qr_scanner(self):
+            try:
+                WalkieActivity = autoclass('org.walkietalkie.pttwalkietalkie.WalkieActivity')
+                started = WalkieActivity.startQrScan()
+                if not started:
+                    return False
+                if self._qr_poll_event:
+                    self._qr_poll_event.cancel()
+                self._qr_poll_event = Clock.schedule_interval(self._poll_android_qr_scan, 0.15)
+                return True
+            except Exception as e:
+                print(f"[QR] Android camera scanner unavailable: {e}")
+                return False
+
+        def _poll_android_qr_scan(self, dt):
+            try:
+                WalkieActivity = autoclass('org.walkietalkie.pttwalkietalkie.WalkieActivity')
+                res = WalkieActivity.pollQrResult()
+                if not res:
+                    return
+                if self._qr_poll_event:
+                    self._qr_poll_event.cancel()
+                    self._qr_poll_event = None
+                if res == "__CANCELLED__":
+                    self._set_qr_status("QR scan cancelled")
+                    return
+                if res.startswith("__ERR__:"):
+                    self._set_qr_status(f"Camera error: {res[8:36]}")
+                    return
+                self._handle_scanned_qr(res)
+            except Exception as e:
+                if self._qr_poll_event:
+                    self._qr_poll_event.cancel()
+                    self._qr_poll_event = None
+                self._set_qr_status(f"QR poll error: {e}")
+
+        def open_qr_import_popup(self):
+            if self._qr_popup:
+                self._qr_popup.dismiss()
+            box = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(14))
+            box.add_widget(Label(
+                text="Paste scanned QR text (WALKIE:XXXX) or path to QR image:",
+                size_hint_y=None, height=dp(36), font_size='13sp'
+            ))
+            qr_in = TextInput(
+                hint_text="WALKIE:K7M2 or /path/to/qr.png",
+                multiline=False, size_hint_y=None, height=dp(44), font_size='14sp'
+            )
+            box.add_widget(qr_in)
+            row = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(10))
+            btn_add = Button(text="Add from QR", bold=True, background_color=(0.14, 0.52, 0.28, 1))
+            btn_cancel = Button(text="Cancel", bold=True, background_color=(0.35, 0.37, 0.42, 1))
+
+            def _submit(*a):
+                val = qr_in.text.strip()
+                if val and os.path.isfile(val):
+                    try:
+                        val = decode_qr_image_file(val)
+                    except Exception:
+                        val = ""
+                if self._qr_popup:
+                    self._qr_popup.dismiss()
+                self._handle_scanned_qr(val)
+
+            btn_add.bind(on_release=_submit)
+            btn_cancel.bind(on_release=lambda *a: self._qr_popup.dismiss() if self._qr_popup else None)
+            row.add_widget(btn_add)
+            row.add_widget(btn_cancel)
+            box.add_widget(row)
+            popup = Popup(title="Add Friend via QR", content=box, size_hint=(0.90, 0.44))
+            popup.bind(on_dismiss=lambda *a, p=popup: setattr(self, '_qr_popup', None) if self._qr_popup is p else None)
+            self._qr_popup = popup
+            popup.open()
+
+        def _set_qr_status(self, msg):
+            self.lcd_status.text = msg
+            if self._friends_popup_status:
+                self._friends_popup_status.text = msg
+
+        def _stop_android_qr_scan(self):
+            if getattr(self, '_qr_poll_event', None):
+                self._qr_poll_event.cancel()
+                self._qr_poll_event = None
+            try:
+                cls = self._walkie_activity_cls
+                if cls is None and platform == 'android':
+                    cls = autoclass('org.walkietalkie.pttwalkietalkie.WalkieActivity')
+                if cls:
+                    cls.cancelQrScan()
+            except Exception:
+                pass
+
+        def _handle_scanned_qr(self, raw_text):
+            fid, sname = parse_friend_qr(raw_text)
+            if not fid:
+                self._set_qr_status("Invalid Walkie QR code")
+                return False
+            if fid == self.fixed_id:
+                self._set_qr_status("Cannot add your own Fixed ID")
+                return False
+            self._prompt_scanned_friend_name(fid, sname)
+            return True
+
+        def _prompt_scanned_friend_name(self, fid, suggested_name=""):
+            old = self._qr_popup
+            self._qr_popup = None
+            if old:
+                old.dismiss()
+
+            existing = self.friends_store.get_name(fid)
+            prefill = suggested_name or (existing if existing and existing != f"Friend-{fid}" else "")
+            status_word = "Already in Friends list — update name?" if self.friends_store.is_friend(fid) else "New Friend Scanned!"
+
+            box = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(14))
+            box.add_widget(Label(
+                text=f"{status_word}  ID: {fid}",
+                size_hint_y=None, height=dp(26), font_size='15sp', bold=True, color=(0.55, 0.95, 0.65, 1)
+            ))
+            box.add_widget(Label(
+                text="Enter name for this friend:",
+                size_hint_y=None, height=dp(24), font_size='13sp', halign='left'
+            ))
+            name_in = TextInput(
+                text=prefill, hint_text="e.g. Alex, Mom, Base",
+                multiline=False, size_hint_y=None, height=dp(44), font_size='15sp'
+            )
+            box.add_widget(name_in)
+
+            row_actions = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(10))
+            btn_save = Button(text="Save Friend", bold=True, font_size='14sp', background_color=(0.14, 0.55, 0.30, 1))
+            btn_invite = Button(text="Save & Invite", bold=True, font_size='14sp', background_color=(0.82, 0.45, 0.12, 1))
+
+            def _commit(send_invite=False):
+                fname = name_in.text.strip()
+                ok, msg = self.friends_store.add_friend(fid, fname)
+                cur = self._qr_popup
+                self._qr_popup = None
+                if cur:
+                    cur.dismiss()
+                if ok:
+                    disp = self.friends_store.get_name(fid)
+                    self._set_qr_status(f"QR saved: {disp} ({fid})")
+                    self._update_friends_btn_label()
+                    self._refresh_friends_rows()
+                    self._request_presence()
+                    if send_invite:
+                        self._send_friend_invite(fid)
+                else:
+                    self._set_qr_status(f"QR: {msg}")
+
+            btn_save.bind(on_release=lambda *a: _commit(False))
+            btn_invite.bind(on_release=lambda *a: _commit(True))
+            name_in.bind(on_text_validate=lambda *a: _commit(False))
+            row_actions.add_widget(btn_save)
+            row_actions.add_widget(btn_invite)
+            box.add_widget(row_actions)
+
+            btn_cancel = Button(
+                text="Cancel", bold=True, size_hint_y=None, height=dp(40),
+                background_color=(0.35, 0.37, 0.42, 1)
+            )
+
+            def _cancel(*a):
+                cur = self._qr_popup
+                self._qr_popup = None
+                if cur:
+                    cur.dismiss()
+                self._set_qr_status("Cancelled adding scanned friend")
+
+            btn_cancel.bind(on_release=_cancel)
+            box.add_widget(btn_cancel)
+
+            popup = Popup(title="Name Scanned Friend", content=box, size_hint=(0.90, None), height=dp(290))
+            popup.bind(on_dismiss=lambda *a, p=popup: setattr(self, '_qr_popup', None) if self._qr_popup is p else None)
+            self._qr_popup = popup
+            popup.open()
+            Clock.schedule_once(lambda dt: setattr(name_in, 'focus', True), 0.15)
+
+        def open_my_qr_popup(self):
+            if self._qr_popup:
+                self._qr_popup.dismiss()
+            payload = format_friend_qr(self.fixed_id)
+            box = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(14))
+            qr_w = QrCodeWidget(payload, size_hint=(1, 1))
+            box.add_widget(qr_w)
+            lbl = Label(
+                text=f"My Fixed ID: [b]{self.fixed_id}[/b]\nLet your friend scan this QR code",
+                markup=True, halign='center', size_hint_y=None, height=dp(46), font_size='14sp'
+            )
+            box.add_widget(lbl)
+            btn_close = Button(
+                text="Close QR", size_hint_y=None, height=dp(46), font_size='14sp', bold=True,
+                background_color=(0.30, 0.32, 0.38, 1)
+            )
+            box.add_widget(btn_close)
+            popup = Popup(title=f"My Walkie QR ({self.fixed_id})", content=box, size_hint=(0.90, 0.72))
+            btn_close.bind(on_release=lambda *a: popup.dismiss())
+            popup.bind(on_dismiss=lambda *a, p=popup: setattr(self, '_qr_popup', None) if self._qr_popup is p else None)
+            self._qr_popup = popup
+            popup.open()
+
+        def start_qr_friend_scan(self):
+            if platform == 'android':
+                try:
+                    from android.permissions import request_permissions, Permission, check_permission
+                    if not check_permission(Permission.CAMERA):
+                        def _on_perm(perms, grants):
+                            if grants and all(grants):
+                                Clock.schedule_once(lambda dt: self._launch_android_qr_scanner() or self.open_qr_import_popup(), 0)
+                            else:
+                                Clock.schedule_once(lambda dt: self._set_qr_status("Camera permission needed for QR scan"), 0)
+                        request_permissions([Permission.CAMERA], _on_perm)
+                        return
+                except Exception:
+                    pass
+                if self._launch_android_qr_scanner():
+                    return
+            self.open_qr_import_popup()
+
+        def _launch_android_qr_scanner(self):
+            try:
+                WalkieActivity = autoclass('org.walkietalkie.pttwalkietalkie.WalkieActivity')
+                started = WalkieActivity.startQrScan()
+                if not started:
+                    return False
+                if self._qr_poll_event:
+                    self._qr_poll_event.cancel()
+                self._qr_poll_event = Clock.schedule_interval(self._poll_android_qr_scan, 0.15)
+                return True
+            except Exception as e:
+                print(f"[QR] Android camera scanner unavailable: {e}")
+                return False
+
+        def _poll_android_qr_scan(self, dt):
+            try:
+                WalkieActivity = autoclass('org.walkietalkie.pttwalkietalkie.WalkieActivity')
+                res = WalkieActivity.pollQrResult()
+                if not res:
+                    return
+                if self._qr_poll_event:
+                    self._qr_poll_event.cancel()
+                    self._qr_poll_event = None
+                if res == "__CANCELLED__":
+                    self._set_qr_status("QR scan cancelled")
+                    return
+                if res.startswith("__ERR__:"):
+                    self._set_qr_status(f"Camera error: {res[8:36]}")
+                    return
+                self._handle_scanned_qr(res)
+            except Exception as e:
+                if self._qr_poll_event:
+                    self._qr_poll_event.cancel()
+                    self._qr_poll_event = None
+                self._set_qr_status(f"QR poll error: {e}")
+
+        def open_qr_import_popup(self):
+            if self._qr_popup:
+                self._qr_popup.dismiss()
+            box = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(14))
+            box.add_widget(Label(
+                text="Paste scanned QR text (WALKIE:XXXX) or path to QR image:",
+                size_hint_y=None, height=dp(36), font_size='13sp'
+            ))
+            qr_in = TextInput(
+                hint_text="WALKIE:K7M2 or /path/to/qr.png",
+                multiline=False, size_hint_y=None, height=dp(44), font_size='14sp'
+            )
+            box.add_widget(qr_in)
+            row = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(10))
+            btn_add = Button(text="Add from QR", bold=True, background_color=(0.14, 0.52, 0.28, 1))
+            btn_cancel = Button(text="Cancel", bold=True, background_color=(0.35, 0.37, 0.42, 1))
+
+            def _submit(*a):
+                val = qr_in.text.strip()
+                if val and os.path.isfile(val):
+                    try:
+                        val = decode_qr_image_file(val)
+                    except Exception:
+                        val = ""
+                if self._qr_popup:
+                    self._qr_popup.dismiss()
+                self._handle_scanned_qr(val)
+
+            btn_add.bind(on_release=_submit)
+            btn_cancel.bind(on_release=lambda *a: self._qr_popup.dismiss() if self._qr_popup else None)
+            row.add_widget(btn_add)
+            row.add_widget(btn_cancel)
+            box.add_widget(row)
+            popup = Popup(title="Add Friend via QR", content=box, size_hint=(0.90, 0.44))
+            popup.bind(on_dismiss=lambda *a, p=popup: setattr(self, '_qr_popup', None) if self._qr_popup is p else None)
+            self._qr_popup = popup
+            popup.open()
+
+        def _set_qr_status(self, msg):
+            self.lcd_status.text = msg
+            if self._friends_popup_status:
+                self._friends_popup_status.text = msg
+
+        def _stop_android_qr_scan(self):
+            if getattr(self, '_qr_poll_event', None):
+                self._qr_poll_event.cancel()
+                self._qr_poll_event = None
+            try:
+                cls = self._walkie_activity_cls
+                if cls is None and platform == 'android':
+                    cls = autoclass('org.walkietalkie.pttwalkietalkie.WalkieActivity')
+                if cls:
+                    cls.cancelQrScan()
+            except Exception:
+                pass
+
+        def _handle_scanned_qr(self, raw_text):
+            fid, sname = parse_friend_qr(raw_text)
+            if not fid:
+                self._set_qr_status("Invalid Walkie QR code")
+                return False
+            if fid == self.fixed_id:
+                self._set_qr_status("Cannot add your own Fixed ID")
+                return False
+            self._prompt_scanned_friend_name(fid, sname)
+            return True
+
+        def _prompt_scanned_friend_name(self, fid, suggested_name=""):
+            old = self._qr_popup
+            self._qr_popup = None
+            if old:
+                old.dismiss()
+
+            existing = self.friends_store.get_name(fid)
+            prefill = suggested_name or (existing if existing and existing != f"Friend-{fid}" else "")
+            status_word = "Already in Friends list — update name?" if self.friends_store.is_friend(fid) else "New Friend Scanned!"
+
+            box = BoxLayout(orientation='vertical', spacing=dp(10), padding=dp(14))
+            box.add_widget(Label(
+                text=f"{status_word}  ID: {fid}",
+                size_hint_y=None, height=dp(26), font_size='15sp', bold=True, color=(0.55, 0.95, 0.65, 1)
+            ))
+            box.add_widget(Label(
+                text="Enter name for this friend:",
+                size_hint_y=None, height=dp(24), font_size='13sp', halign='left'
+            ))
+            name_in = TextInput(
+                text=prefill, hint_text="e.g. Alex, Mom, Base",
+                multiline=False, size_hint_y=None, height=dp(44), font_size='15sp'
+            )
+            box.add_widget(name_in)
+
+            row_actions = BoxLayout(size_hint_y=None, height=dp(46), spacing=dp(10))
+            btn_save = Button(text="Save Friend", bold=True, font_size='14sp', background_color=(0.14, 0.55, 0.30, 1))
+            btn_invite = Button(text="Save & Invite", bold=True, font_size='14sp', background_color=(0.82, 0.45, 0.12, 1))
+
+            def _commit(send_invite=False):
+                fname = name_in.text.strip()
+                ok, msg = self.friends_store.add_friend(fid, fname)
+                cur = self._qr_popup
+                self._qr_popup = None
+                if cur:
+                    cur.dismiss()
+                if ok:
+                    disp = self.friends_store.get_name(fid)
+                    self._set_qr_status(f"QR saved: {disp} ({fid})")
+                    self._update_friends_btn_label()
+                    self._refresh_friends_rows()
+                    self._request_presence()
+                    if send_invite:
+                        self._send_friend_invite(fid)
+                else:
+                    self._set_qr_status(f"QR: {msg}")
+
+            btn_save.bind(on_release=lambda *a: _commit(False))
+            btn_invite.bind(on_release=lambda *a: _commit(True))
+            name_in.bind(on_text_validate=lambda *a: _commit(False))
+            row_actions.add_widget(btn_save)
+            row_actions.add_widget(btn_invite)
+            box.add_widget(row_actions)
+
+            btn_cancel = Button(
+                text="Cancel", bold=True, size_hint_y=None, height=dp(40),
+                background_color=(0.35, 0.37, 0.42, 1)
+            )
+
+            def _cancel(*a):
+                cur = self._qr_popup
+                self._qr_popup = None
+                if cur:
+                    cur.dismiss()
+                self._set_qr_status("Cancelled adding scanned friend")
+
+            btn_cancel.bind(on_release=_cancel)
+            box.add_widget(btn_cancel)
+
+            popup = Popup(title="Name Scanned Friend", content=box, size_hint=(0.90, None), height=dp(290))
+            popup.bind(on_dismiss=lambda *a, p=popup: setattr(self, '_qr_popup', None) if self._qr_popup is p else None)
+            self._qr_popup = popup
+            popup.open()
+            Clock.schedule_once(lambda dt: setattr(name_in, 'focus', True), 0.15)
+
         def _refresh_friends_rows(self):
             if not self._friends_list_box:
                 return
@@ -1317,22 +2319,28 @@ if HAS_KIVY:
             friends = self.friends_store.list_friends()
             if not friends:
                 self._friends_list_box.add_widget(
-                    Label(text="No saved friends yet. Add a 4-char ID above!", size_hint_y=None, height=40)
+                    Label(text="No saved friends yet. Add a 4-char ID above!", size_hint_y=None, height=dp(44))
                 )
                 return
             for entry in friends:
                 fid = entry["id"]
                 is_on = fid in self.online_friends
                 tag = "[ON]" if is_on else "[OFF]"
-                row = BoxLayout(size_hint_y=None, height=42, spacing=6)
+                row = BoxLayout(size_hint_y=None, height=dp(54), spacing=dp(8))
                 lbl = Label(
                     text=f"{tag} {entry['name']} ({fid})",
-                    color=(0.35, 1.0, 0.45, 1) if is_on else (0.7, 0.72, 0.76, 1),
-                    halign='left', font_size='13sp', size_hint_x=0.58
+                    color=(0.35, 1.0, 0.45, 1) if is_on else (0.72, 0.75, 0.80, 1),
+                    halign='left', valign='middle', font_size='14sp', size_hint_x=0.48
                 )
                 lbl.bind(size=lbl.setter('text_size'))
-                b_inv = Button(text="Invite", size_hint_x=0.24, background_color=(0.12, 0.38, 0.72, 1))
-                b_del = Button(text="Del", size_hint_x=0.18, background_color=(0.6, 0.18, 0.18, 1))
+                b_inv = Button(
+                    text="Invite", font_size='13sp', bold=True,
+                    size_hint_x=0.30, background_color=(0.12, 0.40, 0.76, 1)
+                )
+                b_del = Button(
+                    text="Del", font_size='13sp', bold=True,
+                    size_hint_x=0.22, background_color=(0.64, 0.18, 0.18, 1)
+                )
                 b_inv.bind(on_release=lambda *a, target=fid: self._send_friend_invite(target))
                 b_del.bind(on_release=lambda *a, target=fid: self._remove_friend(target))
                 row.add_widget(lbl)
@@ -1398,7 +2406,28 @@ if HAS_KIVY:
             fid = normalize_fixed_id(target_id)
             if not fid or fid == self.fixed_id:
                 return
+            prev_ch = self._wire_channel()
             code = self.active_invite_code or generate_invite_code()
+            tag_text = f"@{fid} invited you to Private Room {code}!"
+            if self.net_mode != "cloud":
+                body = json.dumps({
+                    "text": tag_text,
+                    "to": fid,
+                    "mentions": [fid],
+                    "invite_code": code,
+                    "from_invite": True,
+                }).encode('utf-8')
+                pkt = TEXT_HEADER + self.device_id + bytes([prev_ch]) + body
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                try:
+                    for addr, p in get_broadcast_targets(BASE_PORT + prev_ch):
+                        try:
+                            sock.sendto(pkt, (addr, p))
+                        except Exception:
+                            pass
+                finally:
+                    sock.close()
             if not self.active_invite_code:
                 self.enter_invite_room(code)
             if self._invite_code_input:
@@ -1410,8 +2439,32 @@ if HAS_KIVY:
                 "invite_code": code,
                 "channel": self._wire_channel(),
             })
+            if sent:
+                self._send_cloud_json({
+                    "type": "chat",
+                    "from": self.fixed_id,
+                    "device_id": self.fixed_id,
+                    "to": fid,
+                    "channel": self._wire_channel(),
+                    "invite_code": code,
+                    "text": tag_text,
+                    "mentions": [fid],
+                    "from_invite": True,
+                })
+            self._append_chat_entry(
+                format_chat_entry(
+                    from_id=self.fixed_id,
+                    text=tag_text,
+                    to_id=fid,
+                    dm=True,
+                    local_id=self.fixed_id,
+                    friends_store=self.friends_store,
+                    mentions=[fid],
+                ),
+                incoming=False,
+            )
             if not sent:
-                note = f"LAN mode: share code {code} with {fid}"
+                note = f"LAN @TAG sent (code {code}) -> {fid}"
                 self.lcd_status.text = note
                 if self._friends_popup_status:
                     self._friends_popup_status.text = note
@@ -1422,12 +2475,30 @@ if HAS_KIVY:
             if self._invite_popup:
                 self._invite_popup.dismiss()
             who = self.friends_store.display_name(from_id)
-            box = BoxLayout(orientation='vertical', spacing=10, padding=10)
+            self._append_chat_entry(
+                format_chat_entry(
+                    from_id=from_id,
+                    text=f"Tagged you to join Private Room {invite_code}!",
+                    to_id=self.fixed_id,
+                    dm=False,
+                    local_id=self.fixed_id,
+                    friends_store=self.friends_store,
+                    mentions=[self.fixed_id],
+                    tag_room=invite_code,
+                ),
+                incoming=True,
+            )
+            _send_android_notification(
+                f"Invite from @{who}",
+                f"Private Room Code: {invite_code} — Tap to open Walkie-Talkie & join!",
+            )
+            self.lcd_status.text = f"@TAG {who} -> Room {invite_code}"
+            box = BoxLayout(orientation='vertical', spacing=dp(12), padding=dp(12))
             box.add_widget(Label(
-                text=f"{who}\ninvites you to Private Room:\n[b]{invite_code}[/b]",
+                text=f"@{who}\ntagged you to join Private Room:\n[b]{invite_code}[/b]",
                 markup=True, halign='center', font_size='15sp'
             ))
-            btns = BoxLayout(size_hint_y=None, height=46, spacing=10)
+            btns = BoxLayout(size_hint_y=None, height=dp(48), spacing=dp(10))
             b_acc = Button(text="ACCEPT & JOIN", background_color=(0.1, 0.65, 0.25, 1), bold=True)
             b_dec = Button(text="DECLINE", background_color=(0.65, 0.18, 0.18, 1), bold=True)
 
@@ -1492,7 +2563,7 @@ if HAS_KIVY:
                 self.led_label.text = "o OFF"
 
         def on_desktop_key_down(self, window, keycode, scancode, codepoint, modifiers):
-            if keycode == 32 and not self.relay_input.focus and not self._friends_popup and not self._invite_popup:
+            if keycode == 32 and not self.relay_input.focus and not self._friends_popup and not self._invite_popup and not self._chat_popup and not self._qr_popup:
                 if not self._space_held:
                     self._space_held = True
                     self.toggle_ptt()
@@ -1535,7 +2606,7 @@ if HAS_KIVY:
             self.cloud_transmitter.stop()
             self.lan_transmitter.stop()
             self.ptt_btn.background_color = (0.14, 0.15, 0.18, 1)
-            self.ptt_btn.text = "( )  TAP TO TALK & LISTEN  ( )\n[size=12sp](Tap Button or Volume Key — Stays Active Until Tapped)[/size]"
+            self.ptt_btn.text = "( )  TAP TO TALK & LISTEN  ( )\n[size=12sp](Tap Button or Vol-UP — Vol-DOWN controls Media)[/size]"
             self.reset_lcd_status(0)
 
         @mainthread
@@ -1561,6 +2632,7 @@ if HAS_KIVY:
             # Release PTT and restore normal OS volume buttons while app is backgrounded
             self._vol_pressed_keys.clear()
             self.on_ptt_release()
+            self._stop_android_qr_scan()
             if self._walkie_activity_cls:
                 try:
                     self._walkie_activity_cls.enableVolumeIntercept(False)
@@ -1569,15 +2641,14 @@ if HAS_KIVY:
             return True
 
         def on_resume(self):
-            if self._walkie_activity_cls:
-                try:
-                    self._walkie_activity_cls.enableVolumeIntercept(True)
-                except Exception:
-                    pass
+            if platform == 'android':
+                _configure_media_keys(intercept_vol_up=True)
+                self._sync_android_media_vol_ui()
 
         def on_stop(self):
             self._stopping = True
             self.want_cloud = False
+            self._stop_android_qr_scan()
             if self._walkie_activity_cls:
                 try:
                     self._walkie_activity_cls.enableVolumeIntercept(False)

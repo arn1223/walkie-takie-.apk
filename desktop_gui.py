@@ -3,21 +3,26 @@ Retro Walkie-Talkie Desktop GUI (Tkinter + sounddevice + numpy)
 Used automatically when running main.py on Windows/Mac/Linux without Kivy,
 or launched directly via `python desktop_gui.py`.
 """
-
 import json
-import time
+import os
 import queue
+import socket
 import threading
 import tkinter as tk
-from tkinter import font as tkfont
+from tkinter import filedialog, font as tkfont
 import numpy as np
 import sounddevice as sd
+try:
+    import winsound
+except ImportError:
+    winsound = None
 
 from walkie_net import (
     SAMPLE_RATE,
     CHUNK_SIZE,
     BUFFER_SIZE,
     MAGIC_HEADER,
+    TEXT_HEADER,
     BASE_PORT,
     DEFAULT_RELAY_URL,
     TX_GAIN,
@@ -35,9 +40,17 @@ from walkie_friends import (
     normalize_invite_code,
     generate_invite_code,
     compute_wire_channel,
+    extract_mentions,
+    format_chat_entry,
+    send_windows_notification,
 )
-
-import socket
+from walkie_qr import (
+    encode_qr_matrix,
+    format_friend_qr,
+    parse_friend_qr,
+    save_qr_png,
+    decode_qr_image_file,
+)
 
 COLOR_BG = "#121317"
 COLOR_BTN_DARK = "#2B2E38"
@@ -51,8 +64,8 @@ class DesktopWalkieGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Retro Walkie-Talkie (PC)")
-        self.root.geometry("410x660")
-        self.root.minsize(360, 560)
+        self.root.geometry("740x650")
+        self.root.minsize(640, 560)
         self.root.configure(bg=COLOR_BG)
 
         self.friends_store = FriendsStore()
@@ -85,6 +98,13 @@ class DesktopWalkieGUI:
         self._friends_status_lbl = None
         self._code_var = None
         self._invite_win = None
+        self._qr_win = None
+        self._qr_cam_cap = None
+        self._qr_cam_after_id = None
+        self.chat_history = []
+        self.chat_unread = 0
+        self.chat_target_id = ""
+        self._tag_cycle_idx = 0
         self._tx_lock = threading.Lock()
         self._out_stream = None
         self._out_lock = threading.Lock()
@@ -114,9 +134,18 @@ class DesktopWalkieGUI:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self):
-        pad = 16
+        main_wrap = tk.Frame(self.root, bg=COLOR_BG)
+        main_wrap.pack(fill=tk.BOTH, expand=True)
+
+        radio_pane = tk.Frame(main_wrap, bg=COLOR_BG, width=395)
+        radio_pane.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        chat_pane = tk.Frame(main_wrap, bg="#171920", width=330)
+        chat_pane.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(0, 12), pady=12)
+
+        pad = 14
         # Top Status Header
-        top = tk.Frame(self.root, bg=COLOR_BG)
+        top = tk.Frame(radio_pane, bg=COLOR_BG)
         top.pack(fill=tk.X, padx=pad, pady=(12, 6))
 
         self.led_label = tk.Label(
@@ -133,7 +162,7 @@ class DesktopWalkieGUI:
         ).pack(side=tk.RIGHT)
 
         # Backlit LCD Screen
-        self.lcd_frame = tk.Frame(self.root, bg=COLOR_LCD_GREEN, bd=0, padx=14, pady=12)
+        self.lcd_frame = tk.Frame(radio_pane, bg=COLOR_LCD_GREEN, bd=0, padx=14, pady=12)
         self.lcd_frame.pack(fill=tk.BOTH, expand=True, padx=pad, pady=6)
 
         lcd_top = tk.Frame(self.lcd_frame, bg=COLOR_LCD_GREEN)
@@ -187,7 +216,7 @@ class DesktopWalkieGUI:
         self.signal_label.pack(side=tk.RIGHT)
 
         # Network Mode Bar
-        net_bar = tk.Frame(self.root, bg=COLOR_BG)
+        net_bar = tk.Frame(radio_pane, bg=COLOR_BG)
         net_bar.pack(fill=tk.X, padx=pad, pady=6)
 
         self.net_mode_btn = tk.Button(
@@ -205,26 +234,33 @@ class DesktopWalkieGUI:
         self.relay_entry.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, ipady=6)
 
         # Friends & Private Invite Room Bar
-        social_bar = tk.Frame(self.root, bg=COLOR_BG)
+        social_bar = tk.Frame(radio_pane, bg=COLOR_BG)
         social_bar.pack(fill=tk.X, padx=pad, pady=(0, 6))
 
         self.friends_btn = tk.Button(
-            social_bar, text="FRIENDS & INVITE (0)", fg="#FFFFFF", bg="#263D5C",
-            bd=0, padx=10, pady=6, font=("Consolas", 10, "bold"),
+            social_bar, text="FRIENDS (0)", fg="#FFFFFF", bg="#263D5C",
+            bd=0, padx=8, pady=6, font=("Consolas", 10, "bold"),
             cursor="hand2", command=self.open_friends_window
         )
-        self.friends_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 6))
+        self.friends_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 5))
+
+        self.chat_badge_btn = tk.Button(
+            social_bar, text="CHAT (0)", fg="#FFFFFF", bg="#214D4A",
+            bd=0, padx=8, pady=6, font=("Consolas", 10, "bold"),
+            cursor="hand2", command=self.focus_chat_box
+        )
+        self.chat_badge_btn.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=(0, 5))
 
         self.room_btn = tk.Button(
-            social_bar, text="ROOM: PUBLIC CH", fg="#D9F5DC", bg="#2B2E38",
-            bd=0, padx=10, pady=6, font=("Consolas", 10, "bold"),
+            social_bar, text="ROOM: PUBLIC", fg="#D9F5DC", bg="#2B2E38",
+            bd=0, padx=8, pady=6, font=("Consolas", 10, "bold"),
             cursor="hand2", command=self._on_room_btn
         )
         self.room_btn.pack(side=tk.LEFT, expand=True, fill=tk.X)
         self._update_friends_btn_label()
 
         # Four Hardware Control Buttons (+, UP, DOWN, PWR)
-        btn_row = tk.Frame(self.root, bg=COLOR_BG)
+        btn_row = tk.Frame(radio_pane, bg=COLOR_BG)
         btn_row.pack(fill=tk.X, padx=pad, pady=8)
 
         for txt, cmd in [("+", self.toggle_mode), ("▲", self.channel_up),
@@ -239,26 +275,78 @@ class DesktopWalkieGUI:
 
         # Large PTT Button (Tap-to-Toggle Full-Duplex)
         self.ptt_btn = tk.Button(
-            self.root,
+            radio_pane,
             text="( )  TAP TO TALK & LISTEN  ( )\n[Tap Spacebar or Click — Stays Active Until Tapped]",
             fg="#EAEAEA", bg="#23252D",
             activebackground="#00B33C", activeforeground="#FFFFFF",
             bd=2, highlightbackground=COLOR_LCD_GREEN, pady=14,
-            font=("Consolas", 12, "bold"), cursor="hand2"
+            font=("Consolas", 11, "bold"), cursor="hand2"
         )
         self.ptt_btn.pack(fill=tk.X, padx=pad, pady=(6, 10))
         self.ptt_btn.bind("<ButtonPress-1>", lambda e: self.toggle_ptt())
 
         # Speaker Grille Canvas
-        grille = tk.Canvas(self.root, height=36, bg=COLOR_BG, highlightthickness=0)
+        grille = tk.Canvas(radio_pane, height=34, bg=COLOR_BG, highlightthickness=0)
         grille.pack(fill=tk.X, padx=pad + 20, pady=(0, 10))
         for i in range(4):
             y = 4 + i * 8
-            grille.create_rectangle(10, y, 350, y + 3, fill="#08080A", outline="")
+            grille.create_rectangle(10, y, 330, y + 3, fill="#08080A", outline="")
+
+        # Right Pane: Live Chat & @Tag Messaging
+        chat_hdr = tk.Frame(chat_pane, bg="#20232C", padx=8, pady=6)
+        chat_hdr.pack(fill=tk.X)
+        tk.Label(
+            chat_hdr, text="CHAT & @TAG", fg="#7CF096", bg="#20232C",
+            font=("Consolas", 10, "bold")
+        ).pack(side=tk.LEFT)
+        self.chat_target_btn = tk.Button(
+            chat_hdr, text="To: PUB CH 1", fg="#FFFFFF", bg="#284A70",
+            bd=0, padx=8, pady=3, font=("Consolas", 9, "bold"),
+            cursor="hand2", command=self._cycle_chat_target
+        )
+        self.chat_target_btn.pack(side=tk.RIGHT)
+
+        chat_body = tk.Frame(chat_pane, bg="#14161C")
+        chat_body.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
+        chat_sb = tk.Scrollbar(chat_body)
+        chat_sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.chat_text_widget = tk.Text(
+            chat_body, bg="#14161C", fg="#EAEAEA", bd=0, wrap=tk.WORD,
+            font=("Consolas", 9), state=tk.DISABLED, yscrollcommand=chat_sb.set,
+            padx=6, pady=6
+        )
+        self.chat_text_widget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        chat_sb.config(command=self.chat_text_widget.yview)
+        self.chat_text_widget.tag_configure("me_room", foreground="#7CF096")
+        self.chat_text_widget.tag_configure("me_dm", foreground="#5EE8D8")
+        self.chat_text_widget.tag_configure("peer_room", foreground="#E8EAF0")
+        self.chat_text_widget.tag_configure("peer_dm", foreground="#7DB9FF")
+        self.chat_text_widget.tag_configure("tag", foreground="#FFB84D", font=("Consolas", 9, "bold"))
+
+        chat_foot = tk.Frame(chat_pane, bg="#171920")
+        chat_foot.pack(fill=tk.X, padx=6, pady=(0, 8))
+        self.chat_var = tk.StringVar()
+        self.chat_entry = tk.Entry(
+            chat_foot, textvariable=self.chat_var, fg="#FFFFFF", bg="#242731",
+            insertbackground="#00FF00", bd=0, font=("Consolas", 10)
+        )
+        self.chat_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=6, padx=(0, 4))
+        self.chat_entry.bind("<Return>", lambda e: self.send_chat_message())
+
+        tk.Button(
+            chat_foot, text="@Tag", fg="#FFFFFF", bg="#9E5B08",
+            bd=0, padx=7, pady=6, font=("Consolas", 9, "bold"),
+            cursor="hand2", command=self._insert_tag_into_chat
+        ).pack(side=tk.LEFT, padx=(0, 4))
+        tk.Button(
+            chat_foot, text="Send", fg="#FFFFFF", bg="#19873E",
+            bd=0, padx=10, pady=6, font=("Consolas", 9, "bold"),
+            cursor="hand2", command=self.send_chat_message
+        ).pack(side=tk.LEFT)
 
     def _bind_keys(self):
         def on_space_press(event):
-            if isinstance(self.root.focus_get(), tk.Entry):
+            if isinstance(self.root.focus_get(), tk.Entry) or (self._qr_win and self._qr_win.winfo_exists()):
                 return
             if not self._space_held:
                 self._space_held = True
@@ -497,6 +585,17 @@ class DesktopWalkieGUI:
                     self._post_ui(lambda f=fid, c=code, w=ch: self._show_incoming_invite_window(f, c, w))
                 elif mtype in ("invite_status", "invite_reply"):
                     self._post_ui(lambda m=msg: self._on_invite_feedback(m))
+                elif mtype == "chat":
+                    is_dm = bool(msg.get("dm"))
+                    if is_dm or (
+                        msg.get("channel") == self._wire_channel()
+                        and msg.get("invite_code", "") == self.active_invite_code
+                    ):
+                        self._post_ui(lambda m=msg: self._on_cloud_chat(m))
+                elif mtype == "tag_alert":
+                    self._post_ui(lambda m=msg: self._on_cloud_tag_alert(m))
+                elif mtype == "chat_status":
+                    self._post_ui(lambda m=msg: self._on_chat_status(m))
             except Exception:
                 pass
 
@@ -522,8 +621,14 @@ class DesktopWalkieGUI:
                 return
             while self._lan_running:
                 try:
-                    packet, _ = sock.recvfrom(BUFFER_SIZE + 64)
-                    if not packet or len(packet) < 9 or packet[:4] != MAGIC_HEADER:
+                    packet, _ = sock.recvfrom(max(BUFFER_SIZE + 64, 2048))
+                    if not packet or len(packet) < 9:
+                        continue
+                    if packet[:4] == TEXT_HEADER:
+                        if packet[4:8] != self.device_id and packet[8] == listen_ch:
+                            self._post_ui(lambda p=packet: self._on_lan_text_packet(p))
+                        continue
+                    if packet[:4] != MAGIC_HEADER:
                         continue
                     if packet[4:8] == self.device_id or packet[8] != listen_ch:
                         continue
@@ -594,9 +699,190 @@ class DesktopWalkieGUI:
         total = len(self.friends_store.list_friends())
         online = len(self.online_friends)
         if total and self.net_mode == "cloud":
-            self.friends_btn.configure(text=f"FRIENDS ({online}/{total} ON)")
+            self.friends_btn.configure(text=f"FRIENDS ({online}/{total})")
         else:
-            self.friends_btn.configure(text=f"FRIENDS & INVITE ({total})")
+            self.friends_btn.configure(text=f"FRIENDS ({total})")
+
+    def _update_chat_btn_label(self):
+        if not hasattr(self, "chat_badge_btn"):
+            return
+        if self.chat_unread > 0:
+            self.chat_badge_btn.configure(text=f"CHAT ({self.chat_unread} NEW)", bg="#B86B0A")
+        else:
+            self.chat_badge_btn.configure(text=f"CHAT ({len(self.chat_history)})", bg="#214D4A")
+
+    def focus_chat_box(self):
+        self.chat_unread = 0
+        self._update_chat_btn_label()
+        if hasattr(self, "chat_entry"):
+            self.chat_entry.focus_set()
+
+    def _ring_pc_alert(self, title=None, body=None):
+        if title:
+            send_windows_notification(title, body or "")
+        try:
+            if winsound:
+                winsound.MessageBeep(winsound.MB_ICONASTERISK)
+            else:
+                self.root.bell()
+        except Exception:
+            pass
+
+    def _append_chat_entry(self, entry, incoming=False):
+        self.chat_history.append(entry)
+        if len(self.chat_history) > 120:
+            self.chat_history = self.chat_history[-120:]
+        if incoming and self.root.focus_get() != getattr(self, "chat_entry", None):
+            self.chat_unread += 1
+        self._update_chat_btn_label()
+        if hasattr(self, "chat_text_widget"):
+            self.chat_text_widget.configure(state=tk.NORMAL)
+            self.chat_text_widget.insert(tk.END, entry["line"] + "\n", entry["kind"])
+            self.chat_text_widget.see(tk.END)
+            self.chat_text_widget.configure(state=tk.DISABLED)
+
+    def _on_cloud_chat(self, msg):
+        entry = format_chat_entry(
+            from_id=msg.get("from", ""),
+            text=msg.get("text", ""),
+            to_id=msg.get("to", ""),
+            dm=bool(msg.get("dm")),
+            local_id=self.fixed_id,
+            friends_store=self.friends_store,
+            mentions=msg.get("mentions"),
+        )
+        self._append_chat_entry(entry, incoming=True)
+        who = self.friends_store.display_name(msg.get("from", ""))
+        if entry["dm"] or entry["tagged_me"]:
+            if not msg.get("from_invite"):
+                title = f"@{who}" if entry["tagged_me"] else f"DM from {who}"
+                self._ring_pc_alert(title, entry["text"])
+            self.lcd_status.configure(text=f"@TAG {who}: {entry['text'][:26]}")
+        elif not self.is_transmitting:
+            self.lcd_status.configure(text=f"CHAT {who}: {entry['text'][:26]}")
+
+    def _on_cloud_tag_alert(self, msg):
+        room_tag = msg.get("invite_code") or f"CH {msg.get('channel', 1)}"
+        entry = format_chat_entry(
+            from_id=msg.get("from", ""),
+            text=msg.get("text", ""),
+            local_id=self.fixed_id,
+            friends_store=self.friends_store,
+            mentions=[self.fixed_id],
+            tag_room=room_tag,
+        )
+        self._append_chat_entry(entry, incoming=True)
+        who = self.friends_store.display_name(msg.get("from", ""))
+        self._ring_pc_alert(f"@{who} tagged you ({room_tag})", entry["text"])
+        self.lcd_status.configure(text=f"@TAG {who} ({room_tag}): {entry['text'][:20]}")
+
+    def _on_chat_status(self, msg):
+        if not msg.get("ok"):
+            who = self.friends_store.display_name(msg.get("to", ""))
+            self.lcd_status.configure(text=f"{who} is offline")
+
+    def _on_lan_text_packet(self, packet):
+        try:
+            payload = json.loads(packet[9:].decode('utf-8'))
+            to_id = normalize_fixed_id(payload.get("to", ""))
+            if to_id and to_id != self.fixed_id:
+                return
+            from_id = packet[4:8].decode('ascii', errors='ignore')
+            entry = format_chat_entry(
+                from_id=from_id,
+                text=payload.get("text", ""),
+                to_id=to_id,
+                dm=bool(to_id),
+                local_id=self.fixed_id,
+                friends_store=self.friends_store,
+                mentions=payload.get("mentions"),
+            )
+            inv_code = normalize_invite_code(payload.get("invite_code", ""))
+            if inv_code:
+                self._show_incoming_invite_window(from_id, inv_code, packet[8])
+                return
+            self._append_chat_entry(entry, incoming=True)
+            who = self.friends_store.display_name(from_id)
+            if entry["dm"] or entry["tagged_me"]:
+                self._ring_pc_alert(f"@{who}", entry["text"])
+            self.lcd_status.configure(text=f"LAN Chat {who}: {entry['text'][:24]}")
+        except Exception:
+            pass
+
+    def _chat_target_label(self):
+        if not self.chat_target_id:
+            return f"To: {self._current_room_label()}"
+        return f"DM: {self.friends_store.display_name(self.chat_target_id)}"
+
+    def _cycle_chat_target(self):
+        ids = [""] + self.friends_store.friend_ids()
+        try:
+            idx = ids.index(self.chat_target_id)
+            self.chat_target_id = ids[(idx + 1) % len(ids)]
+        except ValueError:
+            self.chat_target_id = ""
+        if hasattr(self, "chat_target_btn"):
+            self.chat_target_btn.configure(text=self._chat_target_label())
+
+    def _insert_tag_into_chat(self):
+        friends = self.friends_store.list_friends()
+        if not friends:
+            self.lcd_status.configure(text="Add a friend first to @tag")
+            return
+        entry = friends[self._tag_cycle_idx % len(friends)]
+        self._tag_cycle_idx += 1
+        cur = self.chat_var.get()
+        sep = "" if (not cur or cur.endswith(" ")) else " "
+        self.chat_var.set(f"{cur}{sep}@{entry['id']} ")
+        self.chat_entry.focus_set()
+
+    def send_chat_message(self):
+        text = (self.chat_var.get() or "").strip()[:400]
+        if not text:
+            return
+        self.chat_unread = 0
+        mentions = extract_mentions(text, self.friends_store.list_friends())
+        dm = bool(self.chat_target_id)
+        entry = format_chat_entry(
+            from_id=self.fixed_id,
+            text=text,
+            to_id=self.chat_target_id,
+            dm=dm,
+            local_id=self.fixed_id,
+            friends_store=self.friends_store,
+            mentions=mentions,
+        )
+        self._append_chat_entry(entry, incoming=False)
+        self.chat_var.set("")
+        if self.net_mode == "cloud":
+            self._send_cloud_json({
+                "type": "chat",
+                "from": self.fixed_id,
+                "device_id": self.fixed_id,
+                "to": self.chat_target_id,
+                "channel": self._wire_channel(),
+                "invite_code": self.active_invite_code,
+                "text": text,
+                "mentions": mentions,
+            })
+        else:
+            wire_ch = self._wire_channel()
+            body = json.dumps({
+                "text": text,
+                "to": self.chat_target_id,
+                "mentions": mentions,
+            }).encode('utf-8')
+            pkt = TEXT_HEADER + self.device_id + bytes([wire_ch]) + body
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            try:
+                for addr, p in get_broadcast_targets(BASE_PORT + wire_ch):
+                    try:
+                        sock.sendto(pkt, (addr, p))
+                    except Exception:
+                        pass
+            finally:
+                sock.close()
 
     def _on_presence_update(self, online_ids):
         self.online_friends = online_ids
@@ -667,7 +953,9 @@ class DesktopWalkieGUI:
             self.mode_btn.configure(text="[PUBLIC]  Private")
             self.channel_title.configure(text=f"CH {self.current_channel} / {self.total_channels}")
             self.hashtag_label.configure(text="#MainSquad")
-            self.room_btn.configure(text="ROOM: PUBLIC CH")
+            self.room_btn.configure(text="ROOM: PUBLIC")
+        if hasattr(self, "chat_target_btn"):
+            self.chat_target_btn.configure(text=self._chat_target_label())
 
         if status_msg:
             self.lcd_status.configure(text=status_msg)
@@ -683,7 +971,7 @@ class DesktopWalkieGUI:
 
         win = tk.Toplevel(self.root)
         win.title("Friends & Private Invites")
-        win.geometry("390x480")
+        win.geometry("410x540")
         win.configure(bg=COLOR_BG)
         win.transient(self.root)
         self._friends_win = win
@@ -698,7 +986,18 @@ class DesktopWalkieGUI:
         tk.Button(
             id_row, text="Copy ID", bg="#265A8A", fg="#FFFFFF", bd=0, padx=10, pady=4,
             font=("Consolas", 9, "bold"), command=self.copy_fixed_id
+        ).pack(side=tk.RIGHT, padx=(4, 0))
+        tk.Button(
+            id_row, text="My QR", bg="#1E6B47", fg="#FFFFFF", bd=0, padx=10, pady=4,
+            font=("Consolas", 9, "bold"), command=self.open_my_qr_window
         ).pack(side=tk.RIGHT)
+
+        qr_row = tk.Frame(win, bg=COLOR_BG)
+        qr_row.pack(fill=tk.X, padx=pad, pady=(0, 6))
+        tk.Button(
+            qr_row, text="Scan / Add Friend QR Code", bg="#176B55", fg="#FFFFFF", bd=0,
+            padx=10, pady=5, font=("Consolas", 9, "bold"), command=self.open_qr_scan_window
+        ).pack(fill=tk.X)
 
         code_row = tk.Frame(win, bg=COLOR_BG)
         code_row.pack(fill=tk.X, padx=pad, pady=4)
@@ -773,6 +1072,315 @@ class DesktopWalkieGUI:
         ).pack(fill=tk.X, padx=pad, pady=(0, 10))
 
         self._refresh_friends_rows()
+
+    def _set_qr_status(self, msg):
+        if not self.is_private_mode:
+            self.lcd_status.configure(text=msg)
+        if self._friends_status_lbl and self._friends_status_lbl.winfo_exists():
+            self._friends_status_lbl.configure(text=msg)
+
+    def _stop_qr_camera(self):
+        if self._qr_cam_after_id is not None:
+            try:
+                self.root.after_cancel(self._qr_cam_after_id)
+            except Exception:
+                pass
+            self._qr_cam_after_id = None
+        if self._qr_cam_cap is not None:
+            try:
+                self._qr_cam_cap.release()
+            except Exception:
+                pass
+            self._qr_cam_cap = None
+
+    def _close_qr_win(self):
+        self._stop_qr_camera()
+        win = self._qr_win
+        self._qr_win = None
+        if win and win.winfo_exists():
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def open_my_qr_window(self):
+        self._close_qr_win()
+        payload = format_friend_qr(self.fixed_id)
+        matrix = encode_qr_matrix(payload)
+
+        win = tk.Toplevel(self.root)
+        win.title("My Walkie QR Code")
+        win.geometry("320x380")
+        win.configure(bg=COLOR_BG)
+        win.transient(self.root)
+        self._qr_win = win
+        win.bind("<Destroy>", lambda e, w=win: self._on_qr_win_destroy(e, w))
+
+        tk.Label(
+            win, text=f"Scan to add me ({self.fixed_id})", fg="#BEE6C4", bg=COLOR_BG,
+            font=("Consolas", 11, "bold")
+        ).pack(pady=(12, 6))
+
+        n = len(matrix)
+        quiet = 3
+        scale = 8
+        size = (n + quiet * 2) * scale
+        canvas = tk.Canvas(win, width=size, height=size, bg="#FFFFFF", highlightthickness=0)
+        canvas.pack(pady=6)
+        self._my_qr_canvas = canvas
+        for r, row in enumerate(matrix):
+            y0 = (r + quiet) * scale
+            y1 = y0 + scale
+            for c, val in enumerate(row):
+                if val:
+                    x0 = (c + quiet) * scale
+                    canvas.create_rectangle(x0, y0, x0 + scale, y1, fill="#000000", outline="")
+
+        tk.Label(
+            win, text=f"Payload: {payload}", fg="#96A2B3", bg=COLOR_BG, font=("Consolas", 9)
+        ).pack(pady=(4, 8))
+
+        btn_row = tk.Frame(win, bg=COLOR_BG)
+        btn_row.pack(fill=tk.X, padx=16, pady=(2, 12))
+
+        def _save_png():
+            out = filedialog.asksaveasfilename(
+                parent=win,
+                title="Save Walkie QR Image",
+                defaultextension=".png",
+                initialfile=f"walkie_{self.fixed_id}.png",
+                filetypes=[("PNG image", "*.png")],
+            )
+            if not out:
+                return
+            try:
+                save_qr_png(payload, out)
+                self._set_qr_status(f"Saved My QR -> {os.path.basename(out)}")
+            except Exception as exc:
+                self._set_qr_status(f"Save QR failed: {exc}")
+
+        tk.Button(
+            btn_row, text="Save PNG", bg="#1E6B47", fg="#FFFFFF", bd=0, padx=12, pady=6,
+            font=("Consolas", 9, "bold"), command=_save_png
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        tk.Button(
+            btn_row, text="Close", bg="#3B3E4A", fg="#FFFFFF", bd=0, padx=12, pady=6,
+            font=("Consolas", 9, "bold"), command=self._close_qr_win
+        ).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(6, 0))
+
+    def _on_qr_win_destroy(self, event, target_win):
+        if event.widget is target_win:
+            self._stop_qr_camera()
+            if self._qr_win is target_win:
+                self._qr_win = None
+
+    def open_qr_scan_window(self):
+        self._close_qr_win()
+        win = tk.Toplevel(self.root)
+        win.title("Scan Friend's QR Code")
+        win.geometry("380x440")
+        win.configure(bg=COLOR_BG)
+        win.transient(self.root)
+        self._qr_win = win
+        win.bind("<Destroy>", lambda e, w=win: self._on_qr_win_destroy(e, w))
+
+        pad = 14
+        tk.Label(
+            win, text="Scan Friend's QR In-App", fg="#BEE6C4", bg=COLOR_BG,
+            font=("Consolas", 11, "bold")
+        ).pack(pady=(12, 4))
+
+        cam_lbl = tk.Label(
+            win,
+            text="Checking camera...\nYou can also select a QR image file or paste QR text below.",
+            fg="#96A2B3", bg="#181A20", font=("Consolas", 9),
+            wraplength=330, width=44, height=9
+        )
+        cam_lbl.pack(fill=tk.BOTH, expand=True, padx=pad, pady=6)
+
+        scan_status_lbl = tk.Label(
+            win, text="Ready to scan friend QR", fg="#B0E8B8", bg=COLOR_BG,
+            font=("Consolas", 9), wraplength=340
+        )
+        scan_status_lbl.pack(fill=tk.X, padx=pad, pady=(2, 6))
+
+        def _try_payload(raw_val):
+            raw_val = (raw_val or "").strip()
+            if raw_val and os.path.isfile(raw_val):
+                try:
+                    raw_val = decode_qr_image_file(raw_val)
+                except Exception as exc:
+                    scan_status_lbl.configure(text=f"Image decode error: {exc}", fg="#FF8888")
+                    return False
+            fid, _ = parse_friend_qr(raw_val)
+            if not fid:
+                scan_status_lbl.configure(text="Invalid Walkie QR code (expected WALKIE:XXXX)", fg="#FF8888")
+                self._set_qr_status("Invalid Walkie QR code")
+                return False
+            if fid == self.fixed_id:
+                scan_status_lbl.configure(text="Cannot add your own Fixed ID!", fg="#FFB86C")
+                self._set_qr_status("Cannot add your own Fixed ID")
+                return False
+            return self._handle_scanned_qr(raw_val)
+
+        def _pick_image():
+            path = filedialog.askopenfilename(
+                parent=win,
+                title="Select Friend QR Image",
+                filetypes=[("Image files", "*.png *.jpg *.jpeg *.bmp *.webp"), ("All files", "*.*")],
+            )
+            if not path:
+                return
+            _try_payload(path)
+
+        tk.Button(
+            win, text="Choose QR Image File...", bg="#1E6B47", fg="#FFFFFF", bd=0,
+            pady=6, font=("Consolas", 9, "bold"), command=_pick_image
+        ).pack(fill=tk.X, padx=pad, pady=(0, 6))
+
+        paste_row = tk.Frame(win, bg=COLOR_BG)
+        paste_row.pack(fill=tk.X, padx=pad, pady=(0, 8))
+        qr_var = tk.StringVar()
+        qr_entry = tk.Entry(
+            paste_row, textvariable=qr_var, fg="#FFFFFF", bg="#1F2026",
+            insertbackground="#00FF00", bd=0, font=("Consolas", 10)
+        )
+        qr_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=5, padx=(0, 6))
+        qr_entry.bind("<Return>", lambda e: _try_payload(qr_var.get()))
+        tk.Button(
+            paste_row, text="Scan / Use", bg="#1A5AB0", fg="#FFFFFF", bd=0,
+            padx=10, pady=5, font=("Consolas", 9, "bold"),
+            command=lambda: _try_payload(qr_var.get())
+        ).pack(side=tk.RIGHT)
+
+        tk.Button(
+            win, text="Cancel", bg="#3B3E4A", fg="#FFFFFF", bd=0, pady=6,
+            font=("Consolas", 9, "bold"), command=self._close_qr_win
+        ).pack(fill=tk.X, padx=pad, pady=(0, 12))
+
+        self._start_desktop_cam_qr(win, cam_lbl, _try_payload)
+
+    def _start_desktop_cam_qr(self, win, cam_lbl, on_payload):
+        try:
+            import cv2  # Optional on PC; falls back cleanly to QR image / paste in-app
+            cap = cv2.VideoCapture(0)
+            if not cap or not cap.isOpened():
+                if cap:
+                    cap.release()
+                cam_lbl.configure(text="No camera detected.\nUse 'Choose QR Image File...' or paste QR text below.")
+                return
+            self._qr_cam_cap = cap
+            detector = cv2.QRCodeDetector()
+            cam_lbl.configure(text="", width=0, height=0)
+
+            def _tick():
+                if self._closing or self._qr_win is not win or not win.winfo_exists() or self._qr_cam_cap is not cap:
+                    return
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    data, _, _ = detector.detectAndDecode(frame)
+                    if data and on_payload(data):
+                        return
+                    h, w = frame.shape[:2]
+                    tw = 320
+                    th = max(120, int(h * (tw / max(w, 1))))
+                    small = cv2.resize(frame, (tw, th))
+                    rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+                    ppm = f"P6\n{tw} {th}\n255\n".encode("ascii") + rgb.tobytes()
+                    photo = tk.PhotoImage(data=ppm, format="PPM")
+                    cam_lbl.configure(image=photo)
+                    cam_lbl._qr_photo = photo
+                self._qr_cam_after_id = self.root.after(70, _tick)
+
+            self._qr_cam_after_id = self.root.after(40, _tick)
+        except Exception:
+            cam_lbl.configure(
+                text="Live webcam preview unavailable here (opencv-python not installed).\n"
+                     "Use 'Choose QR Image File...' or paste WALKIE:XXXX below."
+            )
+
+    def _handle_scanned_qr(self, raw_text):
+        fid, sname = parse_friend_qr(raw_text)
+        if not fid:
+            self._set_qr_status("Invalid Walkie QR code")
+            return False
+        if fid == self.fixed_id:
+            self._set_qr_status("Cannot add your own Fixed ID")
+            return False
+        self._prompt_scanned_friend_name(fid, sname)
+        return True
+
+    def _prompt_scanned_friend_name(self, fid, suggested_name=""):
+        self._close_qr_win()
+        existing = self.friends_store.get_name(fid)
+        prefill = suggested_name or (existing if existing and existing != f"Friend-{fid}" else "")
+        status_word = "Already in Friends list — update name?" if self.friends_store.is_friend(fid) else "New Friend Scanned!"
+
+        win = tk.Toplevel(self.root)
+        win.title("Name Scanned Friend")
+        win.geometry("350x220")
+        win.configure(bg=COLOR_BG)
+        win.transient(self.root)
+        win.grab_set()
+        self._qr_win = win
+        win.bind("<Destroy>", lambda e, w=win: self._on_qr_win_destroy(e, w))
+
+        pad = 16
+        tk.Label(
+            win, text=f"{status_word}  ID: {fid}", fg="#8FF2A6", bg=COLOR_BG,
+            font=("Consolas", 11, "bold")
+        ).pack(pady=(14, 6))
+        tk.Label(
+            win, text="Enter name for this friend:", fg="#D0D6E0", bg=COLOR_BG,
+            font=("Consolas", 9)
+        ).pack(anchor="w", padx=pad)
+
+        name_var = tk.StringVar(value=prefill)
+        name_entry = tk.Entry(
+            win, textvariable=name_var, fg="#FFFFFF", bg="#1F2026",
+            insertbackground="#00FF00", bd=0, font=("Consolas", 11)
+        )
+        name_entry.pack(fill=tk.X, padx=pad, pady=(4, 12), ipady=6)
+
+        def _commit(send_invite=False):
+            fname = name_var.get().strip()
+            ok, msg = self.friends_store.add_friend(fid, fname)
+            self._close_qr_win()
+            if ok:
+                disp = self.friends_store.get_name(fid)
+                self._set_qr_status(f"QR saved: {disp} ({fid})")
+                self._update_friends_btn_label()
+                self._refresh_friends_rows()
+                self._request_presence()
+                if send_invite:
+                    self._send_friend_invite(fid)
+            else:
+                self._set_qr_status(f"QR: {msg}")
+
+        def _cancel():
+            self._close_qr_win()
+            self._set_qr_status("Cancelled adding scanned friend")
+
+        row_actions = tk.Frame(win, bg=COLOR_BG)
+        row_actions.pack(fill=tk.X, padx=pad, pady=(0, 8))
+        tk.Button(
+            row_actions, text="Save Friend", bg="#1F7A3E", fg="#FFFFFF", bd=0,
+            pady=6, font=("Consolas", 9, "bold"), command=lambda: _commit(False)
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 5))
+        tk.Button(
+            row_actions, text="Save & Invite", bg="#C26A12", fg="#FFFFFF", bd=0,
+            pady=6, font=("Consolas", 9, "bold"), command=lambda: _commit(True)
+        ).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(5, 0))
+
+        tk.Button(
+            win, text="Cancel", bg="#3B3E4A", fg="#FFFFFF", bd=0,
+            pady=5, font=("Consolas", 9, "bold"), command=_cancel
+        ).pack(fill=tk.X, padx=pad, pady=(0, 12))
+
+        name_entry.bind("<Return>", lambda e: _commit(False))
+        win.bind("<Escape>", lambda e: _cancel())
+        name_entry.focus_set()
+        name_entry.icursor(tk.END)
         self._request_presence()
 
     def _refresh_friends_rows(self):
@@ -857,7 +1465,28 @@ class DesktopWalkieGUI:
         fid = normalize_fixed_id(target_id)
         if not fid or fid == self.fixed_id:
             return
+        prev_ch = self._wire_channel()
         code = self.active_invite_code or generate_invite_code()
+        tag_text = f"@{fid} invited you to Private Room {code}!"
+        if self.net_mode != "cloud":
+            body = json.dumps({
+                "text": tag_text,
+                "to": fid,
+                "mentions": [fid],
+                "invite_code": code,
+                "from_invite": True,
+            }).encode('utf-8')
+            pkt = TEXT_HEADER + self.device_id + bytes([prev_ch]) + body
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            try:
+                for addr, p in get_broadcast_targets(BASE_PORT + prev_ch):
+                    try:
+                        sock.sendto(pkt, (addr, p))
+                    except Exception:
+                        pass
+            finally:
+                sock.close()
         if not self.active_invite_code:
             self.enter_invite_room(code)
         if self._code_var:
@@ -869,8 +1498,32 @@ class DesktopWalkieGUI:
             "invite_code": code,
             "channel": self._wire_channel(),
         })
+        if sent:
+            self._send_cloud_json({
+                "type": "chat",
+                "from": self.fixed_id,
+                "device_id": self.fixed_id,
+                "to": fid,
+                "channel": self._wire_channel(),
+                "invite_code": code,
+                "text": tag_text,
+                "mentions": [fid],
+                "from_invite": True,
+            })
+        self._append_chat_entry(
+            format_chat_entry(
+                from_id=self.fixed_id,
+                text=tag_text,
+                to_id=fid,
+                dm=True,
+                local_id=self.fixed_id,
+                friends_store=self.friends_store,
+                mentions=[fid],
+            ),
+            incoming=False,
+        )
         if not sent:
-            note = f"LAN mode: share code {code} with {fid}"
+            note = f"LAN @TAG sent (code {code}) -> {fid}"
             self.lcd_status.configure(text=note)
             if self._friends_status_lbl and self._friends_status_lbl.winfo_exists():
                 self._friends_status_lbl.configure(text=note)
@@ -881,16 +1534,35 @@ class DesktopWalkieGUI:
         if self._invite_win and self._invite_win.winfo_exists():
             self._invite_win.destroy()
         who = self.friends_store.display_name(from_id)
+        self._append_chat_entry(
+            format_chat_entry(
+                from_id=from_id,
+                text=f"Tagged you to join Private Room {invite_code}!",
+                to_id=self.fixed_id,
+                dm=False,
+                local_id=self.fixed_id,
+                friends_store=self.friends_store,
+                mentions=[self.fixed_id],
+                tag_room=invite_code,
+            ),
+            incoming=True,
+        )
+        self._ring_pc_alert(
+            f"Invite from @{who}",
+            f"Private Room Code: {invite_code} — Open Walkie-Talkie to accept & join!",
+        )
+        self.lcd_status.configure(text=f"@TAG {who} -> Room {invite_code}")
         win = tk.Toplevel(self.root)
         win.title("Incoming Private Invite")
         win.geometry("330x190")
         win.configure(bg=COLOR_BG)
         win.transient(self.root)
+        win.lift()
         self._invite_win = win
 
         tk.Label(
             win,
-            text=f"{who}\ninvites you to Private Room:\n{invite_code}",
+            text=f"@{who}\ntagged you to join Private Room:\n{invite_code}",
             fg="#FFFFFF", bg=COLOR_BG, font=("Consolas", 11, "bold"), pady=18
         ).pack(fill=tk.X, padx=14)
 
@@ -1042,6 +1714,7 @@ class DesktopWalkieGUI:
     def _on_close(self):
         self._closing = True
         self.is_transmitting = False
+        self._close_qr_win()
         self._rx_queue.stop()
         self._stop_lan_receiver()
         if self.ws_client:

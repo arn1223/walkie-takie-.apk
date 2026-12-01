@@ -23,6 +23,7 @@ DTYPE_BYTES = 2
 BUFFER_SIZE = CHUNK_SIZE * DTYPE_BYTES
 
 MAGIC_HEADER = b'WALK'
+TEXT_HEADER = b'TEXT'
 BASE_PORT = 50000
 
 DEFAULT_RELAY_URL = "wss://walkie-takie-relay.onrender.com/ws"

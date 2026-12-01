@@ -11,6 +11,7 @@ from walkie_net import (
     CHUNK_SIZE,
     BUFFER_SIZE,
     MAGIC_HEADER,
+    TEXT_HEADER,
     BASE_PORT,
     DEFAULT_RELAY_URL,
     TX_GAIN,
@@ -28,6 +29,9 @@ from walkie_friends import (
     normalize_invite_code,
     generate_invite_code,
     compute_wire_channel,
+    extract_mentions,
+    format_chat_entry,
+    send_windows_notification,
 )
 
 CHANNELS = 1
@@ -69,6 +73,49 @@ def _send_cloud_join(ws=None):
     if active_invite_code:
         payload["invite_code"] = active_invite_code
     target_ws.send_text(json.dumps(payload))
+
+
+def _send_chat_message(use_cloud: bool, text: str, to_id: str = ""):
+    text = (text or "").strip()[:400]
+    if not text:
+        return
+    clean_to = normalize_fixed_id(to_id) if to_id else ""
+    mentions = extract_mentions(text, friends_store.list_friends())
+    entry = format_chat_entry(
+        from_id=MY_FIXED_ID,
+        text=text,
+        to_id=clean_to,
+        dm=bool(clean_to),
+        local_id=MY_FIXED_ID,
+        friends_store=friends_store,
+        mentions=mentions,
+    )
+    print(entry["line"])
+    if use_cloud and active_ws and active_ws.connected:
+        active_ws.send_text(json.dumps({
+            "type": "chat",
+            "from": MY_FIXED_ID,
+            "device_id": MY_FIXED_ID,
+            "to": clean_to,
+            "channel": _wire_channel(),
+            "invite_code": active_invite_code,
+            "text": text,
+            "mentions": mentions,
+        }))
+    else:
+        wire_ch = _wire_channel()
+        body = json.dumps({"text": text, "to": clean_to, "mentions": mentions}).encode("utf-8")
+        pkt = TEXT_HEADER + MY_DEVICE_ID + bytes([wire_ch]) + body
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            for addr, p in get_broadcast_targets(BASE_PORT + wire_ch):
+                try:
+                    sock.sendto(pkt, (addr, p))
+                except Exception:
+                    pass
+        finally:
+            sock.close()
 
 
 def send_loop_lan(extra_peers: list):
@@ -134,14 +181,35 @@ def receive_loop_lan():
                     continue
 
             try:
-                packet, _ = sock.recvfrom(BUFFER_SIZE + 64)
+                packet, _ = sock.recvfrom(max(BUFFER_SIZE + 64, 2048))
             except socket.timeout:
                 continue
             except Exception:
                 sock = None
                 continue
 
-            if not packet or len(packet) < 9 or packet[:4] != MAGIC_HEADER:
+            if not packet or len(packet) < 9:
+                continue
+            if packet[:4] == TEXT_HEADER:
+                if packet[4:8] != MY_DEVICE_ID and packet[8] == ch:
+                    try:
+                        payload = json.loads(packet[9:].decode("utf-8"))
+                        to_id = normalize_fixed_id(payload.get("to", ""))
+                        if not to_id or to_id == MY_FIXED_ID:
+                            entry = format_chat_entry(
+                                from_id=packet[4:8].decode("ascii", errors="ignore"),
+                                text=payload.get("text", ""),
+                                to_id=to_id,
+                                dm=bool(to_id),
+                                local_id=MY_FIXED_ID,
+                                friends_store=friends_store,
+                                mentions=payload.get("mentions"),
+                            )
+                            print("\n" + entry["line"])
+                    except Exception:
+                        pass
+                continue
+            if packet[:4] != MAGIC_HEADER:
                 continue
             if packet[4:8] == MY_DEVICE_ID or packet[8] != ch:
                 continue
@@ -234,7 +302,48 @@ def run_cloud_connection(relay_url: str, out_stream):
                 elif mtype == "invite_incoming":
                     pending_invite = msg
                     who = friends_store.display_name(msg.get("from", ""))
-                    print(f"\n[!] INVITE from {who} -> Room {msg.get('invite_code')}! Type /accept or /decline")
+                    code = msg.get("invite_code", "")
+                    send_windows_notification(
+                        f"Invite from @{who}",
+                        f"Private Room Code: {code} — Type /accept or open app to join!",
+                    )
+                    print(f"\n[!] @TAG INVITE from @{who} -> Room {code}! Type /accept or /decline")
+                elif mtype == "chat":
+                    is_dm = bool(msg.get("dm"))
+                    if is_dm or (
+                        msg.get("channel") == _wire_channel()
+                        and msg.get("invite_code", "") == active_invite_code
+                    ):
+                        entry = format_chat_entry(
+                            from_id=msg.get("from", ""),
+                            text=msg.get("text", ""),
+                            to_id=msg.get("to", ""),
+                            dm=is_dm,
+                            local_id=MY_FIXED_ID,
+                            friends_store=friends_store,
+                            mentions=msg.get("mentions"),
+                        )
+                        if (entry["dm"] or entry["tagged_me"]) and not msg.get("from_invite"):
+                            who = friends_store.display_name(msg.get("from", ""))
+                            send_windows_notification(f"@{who}", entry["text"])
+                        print("\n" + entry["line"])
+                elif mtype == "tag_alert":
+                    room_tag = msg.get("invite_code") or f"CH {msg.get('channel', 1)}"
+                    entry = format_chat_entry(
+                        from_id=msg.get("from", ""),
+                        text=msg.get("text", ""),
+                        local_id=MY_FIXED_ID,
+                        friends_store=friends_store,
+                        mentions=[MY_FIXED_ID],
+                        tag_room=room_tag,
+                    )
+                    who = friends_store.display_name(msg.get("from", ""))
+                    send_windows_notification(f"@{who} tagged you ({room_tag})", entry["text"])
+                    print("\n" + entry["line"])
+                elif mtype == "chat_status":
+                    if not msg.get("ok"):
+                        who = friends_store.display_name(msg.get("to", ""))
+                        print(f"[!] {who} is offline")
                 elif mtype == "invite_status":
                     who = friends_store.display_name(msg.get("to", ""))
                     code = msg.get("invite_code", "")
@@ -346,12 +455,15 @@ def input_command_loop(use_cloud: bool):
                         rx_queue.clear()
                     if use_cloud:
                         _send_cloud_join()
+                tag_text = f"@{fid} invited you to Private Room {active_invite_code}!"
                 if use_cloud and active_ws and active_ws.connected:
                     active_ws.send_text(json.dumps({
                         "type": "invite", "to": fid, "from": MY_FIXED_ID,
                         "invite_code": active_invite_code, "channel": _wire_channel(),
                     }))
+                    _send_chat_message(True, tag_text, to_id=fid)
                 else:
+                    _send_chat_message(False, tag_text, to_id=fid)
                     print(f"[*] Share Private Invite Code {active_invite_code} with {fid}")
                 continue
             if cmd == '/code' or cmd.startswith('/code '):
@@ -389,6 +501,20 @@ def input_command_loop(use_cloud: bool):
                 else:
                     print("[*] Declined invite.")
                 continue
+            if cmd.startswith('/say ') or cmd.startswith('/chat '):
+                msg_text = raw_cmd.split(None, 1)[1] if len(raw_cmd.split(None, 1)) > 1 else ""
+                _send_chat_message(use_cloud, msg_text)
+                continue
+            if cmd.startswith('/dm '):
+                parts = raw_cmd[4:].strip().split(None, 1)
+                if len(parts) < 2:
+                    print("[!] Usage: /dm <4-char ID> <message>")
+                else:
+                    _send_chat_message(use_cloud, parts[1], to_id=parts[0])
+                continue
+            if cmd.startswith('@'):
+                _send_chat_message(use_cloud, raw_cmd)
+                continue
 
             if is_transmitting:
                 is_transmitting = False
@@ -422,7 +548,7 @@ def main():
     ch_input = input("Enter Channel [1-6] (Default 1): ").strip()
     current_channel = int(ch_input) if ch_input in ['1', '2', '3', '4', '5', '6'] else 1
 
-    print("[+] Controls: [ENTER] = Talk+Listen Toggle | [1-6] CH | /private /public | /friends /add /invite /code | q Quit")
+    print("[+] Controls: [ENTER] = Talk+Listen | [1-6] CH | /private /public | /friends /add /invite /code | /say /dm | q Quit")
 
     if use_cloud:
         relay_input = input(f"Enter relay URL (Press Enter for default: {DEFAULT_RELAY_URL}): ").strip()
