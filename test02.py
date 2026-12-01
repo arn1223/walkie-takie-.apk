@@ -1,3 +1,4 @@
+import os
 import socket
 import threading
 import sys
@@ -25,6 +26,7 @@ from walkie_net import (
 )
 from walkie_friends import (
     FriendsStore,
+    LanPresenceService,
     normalize_fixed_id,
     normalize_invite_code,
     generate_invite_code,
@@ -40,6 +42,7 @@ DTYPE = 'int16'
 friends_store = FriendsStore()
 MY_FIXED_ID = friends_store.fixed_id
 MY_DEVICE_ID = friends_store.device_id_bytes
+SESSION_ID = os.urandom(6).hex()
 running = True
 is_transmitting = False
 current_channel = 1
@@ -48,6 +51,7 @@ active_invite_code = ""
 pending_invite = None
 active_ws = None
 rx_queue = None
+lan_presence = LanPresenceService(MY_DEVICE_ID, MY_FIXED_ID)
 
 
 def _wire_channel() -> int:
@@ -69,6 +73,7 @@ def _send_cloud_join(ws=None):
         "type": "join",
         "channel": _wire_channel(),
         "device_id": MY_FIXED_ID,
+        "session_id": SESSION_ID,
     }
     if active_invite_code:
         payload["invite_code"] = active_invite_code
@@ -171,23 +176,32 @@ def receive_loop_lan():
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 try:
                     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    if hasattr(socket, "SIO_UDP_CONNRESET"):
+                        try:
+                            sock.ioctl(socket.SIO_UDP_CONNRESET, False)
+                        except Exception:
+                            pass
                     sock.settimeout(0.5)
                     sock.bind(('', port))
                     bound_channel = ch
-                    print(f"[*] LAN Receiver listening on {_room_label()} (Wire CH {ch}, Port {port})...")
+                    lan_presence.start(ch)
+                    print(f"[*] LAN Receiver listening on {_room_label()} (Wire CH {ch}, Port {port}, {lan_presence.room_peer_count(ch)} online)...")
                 except Exception as e:
                     print(f"[!] Bind error on port {port}: {e}")
                     time.sleep(1.0)
                     continue
 
             try:
-                packet, _ = sock.recvfrom(max(BUFFER_SIZE + 64, 2048))
-            except socket.timeout:
+                packet, addr = sock.recvfrom(max(BUFFER_SIZE + 64, 2048))
+            except (socket.timeout, ConnectionResetError):
                 continue
             except Exception:
                 sock = None
                 continue
 
+            if lan_presence.observe_packet(packet, ch, addr=addr):
+                continue
             if not packet or len(packet) < 9:
                 continue
             if packet[:4] == TEXT_HEADER:
@@ -392,6 +406,15 @@ def run_cloud_connection(relay_url: str, out_stream):
     threading.Thread(target=manager_loop, daemon=True).start()
 
 
+def _sync_room_change(use_cloud: bool):
+    if rx_queue:
+        rx_queue.clear()
+    if use_cloud:
+        _send_cloud_join()
+    else:
+        lan_presence.set_channel(_wire_channel())
+
+
 def input_command_loop(use_cloud: bool):
     """Handle Enter full-duplex talk/mute toggle, channel/mode/invite commands, and quit."""
     global is_transmitting, running, current_channel, is_private_mode, active_invite_code, pending_invite
@@ -404,37 +427,42 @@ def input_command_loop(use_cloud: bool):
             if cmd in ['1', '2', '3', '4', '5', '6']:
                 active_invite_code = ""
                 current_channel = int(cmd)
-                if rx_queue:
-                    rx_queue.clear()
+                _sync_room_change(use_cloud)
                 print(f"[+] Switched to {_room_label()}")
-                if use_cloud:
-                    _send_cloud_join()
                 continue
             if cmd in ('p', '/private'):
                 active_invite_code = ""
                 is_private_mode = True
-                if rx_queue:
-                    rx_queue.clear()
+                _sync_room_change(use_cloud)
                 print(f"[+] Private Isolated Mode: {_room_label()}")
-                if use_cloud:
-                    _send_cloud_join()
                 continue
             if cmd in ('u', '/public'):
                 active_invite_code = ""
                 is_private_mode = False
-                if rx_queue:
-                    rx_queue.clear()
+                _sync_room_change(use_cloud)
                 print(f"[+] Public Mode: {_room_label()}")
-                if use_cloud:
-                    _send_cloud_join()
                 continue
             if cmd == '/friends':
                 friends = friends_store.list_friends()
-                print(f"[*] My Fixed ID: {MY_FIXED_ID} | Saved Friends ({len(friends)}):")
-                for f in friends:
-                    print(f"    - {f['name']} ({f['id']})")
-                if use_cloud and active_ws and active_ws.connected and friends:
-                    active_ws.send_text(json.dumps({"type": "presence", "ids": friends_store.friend_ids()}))
+                if use_cloud:
+                    print(f"[*] My Fixed ID: {MY_FIXED_ID} | Saved Friends ({len(friends)}):")
+                    for f in friends:
+                        print(f"    - {f['name']} ({f['id']})")
+                    if active_ws and active_ws.connected and friends:
+                        active_ws.send_text(json.dumps({"type": "presence", "ids": friends_store.friend_ids()}))
+                else:
+                    lan_presence.probe_now()
+                    online = lan_presence.online_friend_ids(friends_store.friend_ids())
+                    room_cnt = lan_presence.room_peer_count(_wire_channel(), include_self=True)
+                    print(f"[*] My Fixed ID: {MY_FIXED_ID} | {_room_label()}: {room_cnt} online | Friends ({len(online)}/{len(friends)}):")
+                    for f in friends:
+                        tag = "ON " if f["id"] in online else "OFF"
+                        print(f"    [{tag}] {f['name']} ({f['id']})")
+                continue
+            if cmd == '/peers' and not use_cloud:
+                lan_presence.probe_now()
+                room_cnt = lan_presence.room_peer_count(_wire_channel(), include_self=True)
+                print(f"[*] {_room_label()} (LAN) has {room_cnt} device(s) online")
                 continue
             if cmd.startswith('/add '):
                 parts = raw_cmd[5:].strip().split(maxsplit=1)
@@ -451,10 +479,7 @@ def input_command_loop(use_cloud: bool):
                 if not active_invite_code:
                     active_invite_code = generate_invite_code()
                     is_private_mode = True
-                    if rx_queue:
-                        rx_queue.clear()
-                    if use_cloud:
-                        _send_cloud_join()
+                    _sync_room_change(use_cloud)
                 tag_text = f"@{fid} invited you to Private Room {active_invite_code}!"
                 if use_cloud and active_ws and active_ws.connected:
                     active_ws.send_text(json.dumps({
@@ -474,11 +499,8 @@ def input_command_loop(use_cloud: bool):
                     continue
                 active_invite_code = code
                 is_private_mode = True
-                if rx_queue:
-                    rx_queue.clear()
+                _sync_room_change(use_cloud)
                 print(f"[+] Joined Private Invite Room: {code}")
-                if use_cloud:
-                    _send_cloud_join()
                 continue
             if cmd in ('/accept', '/decline') and pending_invite:
                 accepted = (cmd == '/accept')
@@ -493,11 +515,8 @@ def input_command_loop(use_cloud: bool):
                 if accepted:
                     active_invite_code = normalize_invite_code(inv.get("invite_code", ""))
                     is_private_mode = True
-                    if rx_queue:
-                        rx_queue.clear()
+                    _sync_room_change(use_cloud)
                     print(f"[+] Accepted invite -> Room {active_invite_code}")
-                    if use_cloud:
-                        _send_cloud_join()
                 else:
                     print("[*] Declined invite.")
                 continue
@@ -528,6 +547,7 @@ def input_command_loop(use_cloud: bool):
     finally:
         print("\n[*] Exiting Walkie-Talkie...")
         running = False
+        lan_presence.stop()
 
 
 def main():

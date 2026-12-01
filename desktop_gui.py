@@ -36,6 +36,7 @@ from walkie_net import (
 )
 from walkie_friends import (
     FriendsStore,
+    LanPresenceService,
     normalize_fixed_id,
     normalize_invite_code,
     generate_invite_code,
@@ -88,7 +89,9 @@ class DesktopWalkieGUI:
         self.is_connecting = False
         self._closing = False
         self._connect_gen = 0
+        self.session_id = os.urandom(6).hex()
         self.peer_count = 0
+        self._room_count_synced = False
 
         self.is_transmitting = False
         self._space_held = False
@@ -117,6 +120,11 @@ class DesktopWalkieGUI:
         self._lan_running = False
         self._speaker_reset_after = None
         self._ui_queue = queue.Queue()
+        self.lan_presence = LanPresenceService(
+            self.device_id,
+            self.fixed_id,
+            on_change=lambda: self._post_ui(self._on_lan_presence_changed),
+        )
 
         self._build_ui()
         self._bind_keys()
@@ -404,7 +412,7 @@ class DesktopWalkieGUI:
                 fn()
             except Exception as e:
                 print(f"[UI] Callback error: {e}")
-        self._presence_ticks = (self._presence_ticks + 1) % 250
+        self._presence_ticks = (self._presence_ticks + 1) % 150
         if self._presence_ticks == 0 and self.net_mode == "cloud":
             self._request_presence()
         if not self._closing:
@@ -433,7 +441,11 @@ class DesktopWalkieGUI:
         self.lcd_status.configure(text=f"{prefix}: {who} talking!")
         if self._speaker_reset_after:
             self.root.after_cancel(self._speaker_reset_after)
-        self._speaker_reset_after = self.root.after(1800, self._reset_status_idle)
+        self._speaker_reset_after = self.root.after(1800, self._on_speaker_timeout)
+
+    def _on_speaker_timeout(self):
+        self._speaker_reset_after = None
+        self._reset_status_idle()
 
     def _reset_status_idle(self):
         if not self.is_powered_on:
@@ -441,11 +453,16 @@ class DesktopWalkieGUI:
         elif self.is_transmitting:
             self.lcd_status.configure(text=f">> TX+RX LIVE: {self._current_room_label()} <<")
         elif self.net_mode == "cloud":
+            cnt = str(self.peer_count) if self._room_count_synced else "..."
             self.lcd_status.configure(
-                text=f"CLOUD {self._current_room_label()} ({self.peer_count} online)"
+                text=f"CLOUD {self._current_room_label()} ({cnt} online)"
             )
+        elif self.want_cloud:
+            self.lcd_status.configure(text="Reconnecting to cloud relay...")
         else:
-            self.lcd_status.configure(text=f"LAN {self._current_room_label()} (Local Wi-Fi)")
+            self.lcd_status.configure(
+                text=f"LAN {self._current_room_label()} ({self.peer_count} online)"
+            )
 
     # ─── Cloud Relay Logic ───────────────────────────────────────────────────
     def toggle_net_mode(self):
@@ -475,9 +492,12 @@ class DesktopWalkieGUI:
         self.is_connecting = True
         self._connect_gen += 1
         gen = self._connect_gen
+        self.peer_count = 0
+        self._room_count_synced = False
         self.relay_url = normalize_relay_url(url)
         self.relay_var.set(self.relay_url)
 
+        self.net_badge.configure(text="ONLINE: --")
         self.net_mode_btn.configure(text="Connecting...", bg="#8A6D00")
         self.signal_label.configure(text="LINK: WAKING...")
         self.lcd_status.configure(text="Connecting to cloud relay...")
@@ -485,7 +505,7 @@ class DesktopWalkieGUI:
         def worker():
             ws = SimpleWebSocket(
                 self.relay_url,
-                on_message=self._on_ws_message,
+                on_message=lambda data, op: self._on_ws_message(data, op, gen),
                 on_close=lambda: self._post_ui(lambda: self._on_ws_drop(gen)),
             )
             ok = ws.connect_with_retry(
@@ -500,21 +520,23 @@ class DesktopWalkieGUI:
                 self.ws_client = ws
                 self._stop_lan_receiver()
                 self._send_cloud_join()
-                self._request_presence()
-                self._post_ui(self._on_cloud_connected)
+                self._post_ui(lambda g=gen: self._on_cloud_connected(g))
             else:
                 err = ws.last_error or "Timeout"
                 self._post_ui(lambda e=err: self._on_cloud_failed(e))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_cloud_connected(self):
+    def _on_cloud_connected(self, gen=None):
+        if gen is not None and (gen != self._connect_gen or not self.want_cloud):
+            return
         self.is_connecting = False
         self.net_mode = "cloud"
         self.net_mode_btn.configure(text="CLOUD", bg="#1A45A0")
         self.signal_label.configure(text="LINK: CLOUD OK")
+        self._request_presence()
         self._update_friends_btn_label()
-        self._reset_status_idle()
+        self._update_peer_ui()
 
     def _on_cloud_failed(self, err):
         self.is_connecting = False
@@ -527,6 +549,12 @@ class DesktopWalkieGUI:
         if not self.want_cloud:
             return
         self.net_mode = "lan"
+        self.peer_count = 0
+        self._room_count_synced = False
+        self.online_friends.clear()
+        self._update_friends_btn_label()
+        self._refresh_friends_rows()
+        self.net_badge.configure(text="ONLINE: --")
         self.net_mode_btn.configure(text="Reconnecting", bg="#8A6D00")
         self.signal_label.configure(text="LINK: RETRY...")
         self.lcd_status.configure(text="Relay dropped! Reconnecting in 3s...")
@@ -547,17 +575,23 @@ class DesktopWalkieGUI:
     def _switch_to_lan(self, status_msg):
         self._disconnect_cloud(to_lan=False)
         self.net_mode = "lan"
-        self.peer_count = 0
+        self.want_cloud = False
+        self.peer_count = 1 if self.is_powered_on else 0
+        self._room_count_synced = False
         self.online_friends.clear()
-        self._update_friends_btn_label()
-        self.net_badge.configure(text="LAN MODE")
         self.net_mode_btn.configure(text="LAN Mode", bg="#1A6628")
         self.signal_label.configure(text="LINK: LOCAL WIFI")
-        self.lcd_status.configure(text=status_msg)
         if self.is_powered_on:
             self._start_lan_receiver()
+            self.peer_count = self.lan_presence.room_peer_count(self._wire_channel(), include_self=True)
+            self.net_badge.configure(text=f"ONLINE: {self.peer_count}")
+        else:
+            self.net_badge.configure(text="OFFLINE")
+        self._update_friends_btn_label()
+        self._refresh_friends_rows()
+        self.lcd_status.configure(text=status_msg)
 
-    def _on_ws_message(self, data, opcode):
+    def _on_ws_message(self, data, opcode, gen=None):
         if opcode == 0x02:
             if not data or len(data) < 9 or data[:4] != MAGIC_HEADER:
                 return
@@ -571,10 +605,12 @@ class DesktopWalkieGUI:
                 msg = json.loads(data.decode('utf-8'))
                 mtype = msg.get("type")
                 if mtype in ("joined", "peers"):
-                    if (msg.get("channel") == self._wire_channel()
-                            and msg.get("invite_code", "") == self.active_invite_code):
-                        self.peer_count = msg.get("peers", msg.get("count", 1))
-                        self._post_ui(self._update_peer_ui)
+                    msg_ch = msg.get("channel")
+                    msg_code = msg.get("invite_code", "")
+                    count = msg.get("peers", msg.get("count", 1))
+                    self._post_ui(
+                        lambda g=gen, c=msg_ch, ic=msg_code, n=count: self._on_cloud_peer_count(g, c, ic, n)
+                    )
                 elif mtype == "presence":
                     online = set(msg.get("online") or [])
                     self._post_ui(lambda o=online: self._on_presence_update(o))
@@ -599,15 +635,54 @@ class DesktopWalkieGUI:
             except Exception:
                 pass
 
+    def _on_cloud_peer_count(self, gen, msg_ch, msg_code, count):
+        if gen is not None and (gen != self._connect_gen or not self.want_cloud):
+            return
+        if msg_ch != self._wire_channel() or msg_code != self.active_invite_code:
+            return
+        self.peer_count = max(1, int(count))
+        self._room_count_synced = True
+        if self.net_mode == "cloud":
+            self._update_peer_ui()
+
     def _update_peer_ui(self):
-        self.net_badge.configure(text=f"ONLINE: {self.peer_count}")
-        self._reset_status_idle()
+        if self.net_mode == "cloud":
+            cnt = str(self.peer_count) if self._room_count_synced else "..."
+            self.net_badge.configure(text=f"ONLINE: {cnt}")
+        elif self.want_cloud:
+            self.net_badge.configure(text="ONLINE: --")
+        elif self.is_powered_on:
+            self.net_badge.configure(text=f"ONLINE: {self.peer_count}")
+        else:
+            self.net_badge.configure(text="OFFLINE")
+        if self._speaker_reset_after is None:
+            self._reset_status_idle()
 
     # ─── LAN UDP Logic ───────────────────────────────────────────────────────
+    def _on_lan_presence_changed(self):
+        if self.net_mode != "lan" or self.want_cloud or not self.is_powered_on:
+            return
+        self.peer_count = self.lan_presence.room_peer_count(self._wire_channel(), include_self=True)
+        self.online_friends = self.lan_presence.online_friend_ids(self.friends_store.friend_ids())
+        self._update_friends_btn_label()
+        if self._friends_win and self._friends_win.winfo_exists():
+            self._refresh_friends_rows()
+        self._update_peer_ui()
+
+    def _stop_lan_audio_sock(self):
+        self._lan_running = False
+        if self._lan_sock:
+            try:
+                self._lan_sock.close()
+            except Exception:
+                pass
+            self._lan_sock = None
+
     def _start_lan_receiver(self):
-        self._stop_lan_receiver()
+        self._stop_lan_audio_sock()
         self._lan_running = True
         listen_ch = self._wire_channel()
+        self.lan_presence.start(listen_ch)
 
         def recv_loop():
             port = BASE_PORT + listen_ch
@@ -615,13 +690,21 @@ class DesktopWalkieGUI:
             self._lan_sock = sock
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                if hasattr(socket, "SIO_UDP_CONNRESET"):
+                    try:
+                        sock.ioctl(socket.SIO_UDP_CONNRESET, False)
+                    except Exception:
+                        pass
                 sock.bind(('', port))
             except Exception as e:
                 print(f"[LAN] Bind error on {port}: {e}")
                 return
             while self._lan_running:
                 try:
-                    packet, _ = sock.recvfrom(max(BUFFER_SIZE + 64, 2048))
+                    packet, addr = sock.recvfrom(max(BUFFER_SIZE + 64, 2048))
+                    if self.lan_presence.observe_packet(packet, listen_ch, addr=addr):
+                        continue
                     if not packet or len(packet) < 9:
                         continue
                     if packet[:4] == TEXT_HEADER:
@@ -633,19 +716,16 @@ class DesktopWalkieGUI:
                     if packet[4:8] == self.device_id or packet[8] != listen_ch:
                         continue
                     self._play_pcm(packet[9:], packet[4:8].decode('ascii', errors='ignore'))
+                except ConnectionResetError:
+                    continue
                 except Exception:
                     break
 
         threading.Thread(target=recv_loop, daemon=True).start()
 
     def _stop_lan_receiver(self):
-        self._lan_running = False
-        if self._lan_sock:
-            try:
-                self._lan_sock.close()
-            except Exception:
-                pass
-            self._lan_sock = None
+        self._stop_lan_audio_sock()
+        self.lan_presence.stop()
 
     # ─── Fixed ID, Friends, Invites, & Isolated Room Routing ──────────────────
     def _wire_channel(self):
@@ -671,6 +751,7 @@ class DesktopWalkieGUI:
             "type": "join",
             "channel": self._wire_channel(),
             "device_id": self.fixed_id,
+            "session_id": self.session_id,
         }
         if self.active_invite_code:
             payload["invite_code"] = self.active_invite_code
@@ -678,8 +759,19 @@ class DesktopWalkieGUI:
 
     def _request_presence(self):
         ids = self.friends_store.friend_ids()
-        if ids and self.net_mode == "cloud":
-            self._send_cloud_json({"type": "presence", "ids": ids})
+        if self.net_mode == "cloud":
+            self._send_cloud_json({
+                "type": "presence",
+                "ids": ids,
+                "channel": self._wire_channel(),
+                "invite_code": self.active_invite_code,
+            })
+        elif self.net_mode == "lan" and not self.want_cloud and self.is_powered_on:
+            self.online_friends = self.lan_presence.online_friend_ids(ids)
+            self._update_friends_btn_label()
+            if self._friends_win and self._friends_win.winfo_exists():
+                self._refresh_friends_rows()
+            self.lan_presence.probe_now()
 
     def _copy_text(self, text):
         try:
@@ -696,9 +788,10 @@ class DesktopWalkieGUI:
             self.lcd_status.configure(text=f"Fixed ID: {self.fixed_id}")
 
     def _update_friends_btn_label(self):
-        total = len(self.friends_store.list_friends())
-        online = len(self.online_friends)
-        if total and self.net_mode == "cloud":
+        friend_ids = set(self.friends_store.friend_ids())
+        total = len(friend_ids)
+        online = len(self.online_friends & friend_ids)
+        if total and (self.net_mode == "cloud" or (self.net_mode == "lan" and not self.want_cloud and self.is_powered_on)):
             self.friends_btn.configure(text=f"FRIENDS ({online}/{total})")
         else:
             self.friends_btn.configure(text=f"FRIENDS ({total})")
@@ -885,7 +978,8 @@ class DesktopWalkieGUI:
                 sock.close()
 
     def _on_presence_update(self, online_ids):
-        self.online_friends = online_ids
+        friend_ids = set(self.friends_store.friend_ids())
+        self.online_friends = set(online_ids) & friend_ids
         self._update_friends_btn_label()
         if self._friends_win and self._friends_win.winfo_exists():
             self._refresh_friends_rows()
@@ -932,9 +1026,13 @@ class DesktopWalkieGUI:
     def _apply_room_change(self, status_msg=""):
         self._rx_queue.clear()
         if self.net_mode == "cloud":
+            self._room_count_synced = False
+            self.net_badge.configure(text="ONLINE: ...")
             self._send_cloud_join()
-        elif self.is_powered_on:
+        elif self.is_powered_on and not self.want_cloud:
             self._start_lan_receiver()
+            self.peer_count = self.lan_presence.room_peer_count(self._wire_channel(), include_self=True)
+            self.net_badge.configure(text=f"ONLINE: {self.peer_count}")
 
         is_orange = bool(self.is_private_mode or self.active_invite_code)
         self._set_lcd_bg(COLOR_LCD_ORANGE if is_orange else COLOR_LCD_GREEN)
@@ -1072,6 +1170,7 @@ class DesktopWalkieGUI:
         ).pack(fill=tk.X, padx=pad, pady=(0, 10))
 
         self._refresh_friends_rows()
+        self._request_presence()
 
     def _set_qr_status(self, msg):
         if not self.is_private_mode:
@@ -1458,8 +1557,11 @@ class DesktopWalkieGUI:
 
     def _remove_friend(self, fid):
         self.friends_store.remove_friend(fid)
+        self.online_friends.discard(fid)
         self._update_friends_btn_label()
         self._refresh_friends_rows()
+        if self.net_mode == "cloud":
+            self._request_presence()
 
     def _send_friend_invite(self, target_id):
         fid = normalize_fixed_id(target_id)
@@ -1624,8 +1726,9 @@ class DesktopWalkieGUI:
         self.is_powered_on = not self.is_powered_on
         if self.is_powered_on:
             self.led_label.configure(text="* ON AIR", fg=COLOR_LCD_GREEN)
-            if self.net_mode == "lan":
+            if self.net_mode == "lan" and not self.want_cloud:
                 self._start_lan_receiver()
+                self._on_lan_presence_changed()
             self._reset_status_idle()
         else:
             self.on_ptt_release()
@@ -1633,6 +1736,11 @@ class DesktopWalkieGUI:
             self.led_label.configure(text="o OFF", fg="#777777")
             if self.net_mode == "lan":
                 self._stop_lan_receiver()
+                self.peer_count = 0
+                self.online_friends.clear()
+                self._update_friends_btn_label()
+                self._refresh_friends_rows()
+                self.net_badge.configure(text="OFFLINE")
             self.lcd_status.configure(text="Muted / Standby")
 
     def toggle_ptt(self):

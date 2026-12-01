@@ -24,6 +24,7 @@ from walkie_net import (
 )
 from walkie_friends import (
     FriendsStore,
+    LanPresenceService,
     normalize_fixed_id,
     normalize_invite_code,
     generate_invite_code,
@@ -643,9 +644,10 @@ if HAS_KIVY:
 
     class GroupReceiver(BaseReceiver):
         """Listens for LAN UDP broadcast audio and chat packets."""
-        def __init__(self, device_id, on_speaker_detected, is_rx_muted=None, on_text_packet=None):
+        def __init__(self, device_id, on_speaker_detected, is_rx_muted=None, on_text_packet=None, packet_observer=None):
             super().__init__(device_id, on_speaker_detected, is_rx_muted=is_rx_muted)
             self.on_text_packet = on_text_packet
+            self.packet_observer = packet_observer
             self.thread = None
             self.sock = None
 
@@ -674,6 +676,12 @@ if HAS_KIVY:
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
                 self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                if hasattr(socket, "SIO_UDP_CONNRESET"):
+                    try:
+                        self.sock.ioctl(socket.SIO_UDP_CONNRESET, False)
+                    except Exception:
+                        pass
                 self.sock.bind(('', port))
             except Exception as e:
                 print(f"Bind error on port {port}: {e}")
@@ -683,9 +691,13 @@ if HAS_KIVY:
             try:
                 while self.running:
                     try:
-                        packet, _ = self.sock.recvfrom(max(BUFFER_SIZE + 64, 2048))
+                        packet, addr = self.sock.recvfrom(max(BUFFER_SIZE + 64, 2048))
+                    except ConnectionResetError:
+                        continue
                     except Exception:
                         break
+                    if self.packet_observer and self.packet_observer(packet, self.channel, addr):
+                        continue
                     if packet and len(packet) >= 9 and packet[:4] == TEXT_HEADER:
                         if self.on_text_packet:
                             self.on_text_packet(packet)
@@ -790,8 +802,16 @@ if HAS_KIVY:
             self.is_connecting = False
             self._connect_gen = 0
             self._stopping = False
+            self.session_id = os.urandom(6).hex()
             self.peer_count = 0
+            self._room_count_synced = False
             self.ws_client = None
+
+            self.lan_presence = LanPresenceService(
+                self.device_id,
+                self.fixed_id,
+                on_change=lambda: Clock.schedule_once(lambda dt: self._on_lan_presence_changed(), 0),
+            )
 
             # Full-duplex Transmitters / Receivers (always listens even while transmitting)
             self.lan_transmitter = GroupTransmitter(self.device_id, on_error=self._handle_tx_error)
@@ -799,6 +819,7 @@ if HAS_KIVY:
                 self.device_id,
                 self.handle_speaker_detected,
                 on_text_packet=lambda pkt: Clock.schedule_once(lambda dt, p=pkt: self._on_lan_text_packet(p), 0),
+                packet_observer=self.lan_presence.observe_packet,
             )
             self.lan_receiver.set_volume(self.volume_steps[self.vol_index])
 
@@ -880,20 +901,27 @@ if HAS_KIVY:
             self.lcd_box.bind(pos=lambda obj, val: setattr(self.lcd_rect, 'pos', val),
                               size=lambda obj, val: setattr(self.lcd_rect, 'size', val))
 
-            # LCD Top: Mode & REAL Battery Level
+            # LCD Top: Mode, Online Count & REAL Battery Level
             lcd_top = BoxLayout(orientation='horizontal', size_hint_y=0.2)
             self.mode_btn = Button(
                 text="[b]PUBLIC[/b]  Private", markup=True,
-                font_size='13sp', color=COLOR_LCD_TEXT,
-                background_color=(0, 0, 0, 0), halign='left', size_hint_x=0.6
+                font_size='12sp', color=COLOR_LCD_TEXT,
+                background_color=(0, 0, 0, 0), halign='left', size_hint_x=0.47
             )
             self.mode_btn.bind(size=self.mode_btn.setter('text_size'))
             self.mode_btn.bind(on_release=self.toggle_mode)
             lcd_top.add_widget(self.mode_btn)
 
+            self.online_label = Label(
+                text="ONLINE: --", font_size='11sp', bold=True,
+                color=COLOR_LCD_TEXT, halign='center', size_hint_x=0.29
+            )
+            self.online_label.bind(size=self.online_label.setter('text_size'))
+            lcd_top.add_widget(self.online_label)
+
             self.battery_label = Label(
-                text=f"BAT {get_actual_battery()}%", font_size='13sp', bold=True,
-                color=COLOR_LCD_TEXT, halign='right', size_hint_x=0.4
+                text=f"BAT {get_actual_battery()}%", font_size='11sp', bold=True,
+                color=COLOR_LCD_TEXT, halign='right', size_hint_x=0.24
             )
             self.battery_label.bind(size=self.battery_label.setter('text_size'))
             lcd_top.add_widget(self.battery_label)
@@ -1059,8 +1087,9 @@ if HAS_KIVY:
             if self.want_cloud and self.relay_url:
                 Clock.schedule_once(lambda dt: self._connect_cloud(self.relay_url), 0.5)
             else:
-                self.lan_receiver.start(self.current_channel)
-                self.lcd_status.text = f"LAN CH {self.current_channel} (Local Wi-Fi)"
+                self._start_lan_services(self._wire_channel())
+                self.peer_count = self.lan_presence.room_peer_count(self._wire_channel(), include_self=True)
+                self._update_peer_ui()
 
             return root
 
@@ -1145,7 +1174,7 @@ if HAS_KIVY:
             self.battery_label.text = f"BAT {get_actual_battery()}%"
             self.wifi_label.text = get_actual_wifi_bars()
             self._sync_android_media_vol_ui()
-            self._presence_tick = (self._presence_tick + 1) % 3
+            self._presence_tick = (self._presence_tick + 1) % 2
             if self._presence_tick == 0:
                 self._request_presence()
 
@@ -1172,6 +1201,38 @@ if HAS_KIVY:
             else:
                 self.vol_btn.text = "[b]MUTE[/b] (tap)"
                 self.lcd_status.text = "Audio Muted"
+
+        def _start_lan_services(self, wire_ch):
+            self.lan_receiver.start(wire_ch)
+            self.lan_presence.start(wire_ch)
+
+        def _stop_lan_services(self):
+            self.lan_receiver.stop()
+            self.lan_presence.stop()
+
+        def _on_lan_presence_changed(self):
+            if self.net_mode != "lan" or not self.is_powered_on or not self.lan_presence.is_running:
+                return
+            self.peer_count = self.lan_presence.room_peer_count(self._wire_channel(), include_self=True)
+            self.online_friends = self.lan_presence.online_friend_ids(self.friends_store.friend_ids())
+            self._update_friends_btn_label()
+            if self._friends_popup:
+                self._refresh_friends_rows()
+            self._update_peer_ui()
+
+        def _update_peer_ui(self):
+            if hasattr(self, "online_label"):
+                if self.net_mode == "cloud":
+                    cnt = str(self.peer_count) if self._room_count_synced else "..."
+                    self.online_label.text = f"ONLINE: {cnt}"
+                elif self.is_connecting or (self.want_cloud and not self.lan_presence.is_running):
+                    self.online_label.text = "ONLINE: --"
+                elif self.is_powered_on:
+                    self.online_label.text = f"ONLINE: {self.peer_count}"
+                else:
+                    self.online_label.text = "OFFLINE"
+            if not self.is_transmitting and self.speaker_reset_event is None:
+                self.reset_lcd_status(0)
 
         # ─── Network Mode Switching & Cloud Auto-Reconnect ───────────────────
         def toggle_net_mode(self, *args):
@@ -1204,6 +1265,9 @@ if HAS_KIVY:
             self.is_connecting = True
             self._connect_gen += 1
             gen = self._connect_gen
+            self.peer_count = 0
+            self._room_count_synced = False
+            self._update_peer_ui()
 
             self.lcd_status.text = "Connecting to cloud relay..."
             self.net_mode_btn.text = "Connecting..."
@@ -1212,7 +1276,7 @@ if HAS_KIVY:
             def _do_connect():
                 ws = SimpleWebSocket(
                     url,
-                    on_message=self._on_ws_message,
+                    on_message=lambda data, op: self._on_ws_message(data, op, gen),
                     on_close=lambda: Clock.schedule_once(lambda dt: self._on_ws_close(gen), 0),
                     on_error=self._on_ws_error,
                 )
@@ -1227,42 +1291,52 @@ if HAS_KIVY:
                 if ok:
                     self.ws_client = ws
                     self.net_mode = "cloud"
-                    self.lan_receiver.stop()
+                    self._stop_lan_services()
                     wire_ch = self._wire_channel()
                     if self.is_powered_on:
                         self.cloud_receiver.start(wire_ch)
                     self._send_cloud_join()
-                    self._request_presence()
-                    Clock.schedule_once(lambda dt: self._update_cloud_ui(True, ""), 0)
+                    Clock.schedule_once(lambda dt: self._update_cloud_ui(True, "", gen), 0)
                 else:
                     err = ws.last_error or "Timed out"
-                    Clock.schedule_once(lambda dt, e=err: self._update_cloud_ui(False, e), 0)
+                    Clock.schedule_once(lambda dt, e=err: self._update_cloud_ui(False, e, gen), 0)
 
             threading.Thread(target=_do_connect, daemon=True).start()
 
         @mainthread
-        def _update_cloud_ui(self, success, err=""):
+        def _update_cloud_ui(self, success, err="", gen=None):
+            if gen is not None and gen != self._connect_gen:
+                return
             self.is_connecting = False
             if success:
                 self.net_mode = "cloud"
                 self.net_mode_btn.text = "CLOUD ON"
                 self.net_mode_btn.background_color = (0.1, 0.28, 0.65, 1)
-                self.reset_lcd_status(0)
+                self._request_presence()
+                self._update_friends_btn_label()
+                self._update_peer_ui()
             else:
                 self.net_mode = "lan"
-                self.peer_count = 0
+                self._room_count_synced = False
                 self.online_friends.clear()
-                self._update_friends_btn_label()
                 self.net_mode_btn.text = "LAN Mode"
                 self.net_mode_btn.background_color = (0.1, 0.4, 0.15, 1)
+                if self.is_powered_on:
+                    wire_ch = self._wire_channel()
+                    self._start_lan_services(wire_ch)
+                    self.peer_count = self.lan_presence.room_peer_count(wire_ch, include_self=True)
+                else:
+                    self.peer_count = 0
+                self._update_friends_btn_label()
+                if self._friends_popup:
+                    self._refresh_friends_rows()
+                self._update_peer_ui()
                 short_err = err[:26] if err else "No internet"
                 self.lcd_status.text = f"Cloud err: {short_err}"
-                if self.is_powered_on:
-                    self.lan_receiver.start(self._wire_channel())
                 # Keep retrying silently every 10s if cloud mode was desired (e.g. phone just got signal)
                 if self.want_cloud and not self._stopping:
-                    gen = self._connect_gen
-                    Clock.schedule_once(lambda dt: self._retry_cloud_if_wanted(gen), 10.0)
+                    retry_gen = self._connect_gen
+                    Clock.schedule_once(lambda dt: self._retry_cloud_if_wanted(retry_gen), 10.0)
 
         def _retry_cloud_if_wanted(self, gen):
             if not self._stopping and self.want_cloud and gen == self._connect_gen and self.net_mode != "cloud":
@@ -1276,16 +1350,24 @@ if HAS_KIVY:
                 self.ws_client = None
             if to_lan:
                 self.net_mode = "lan"
-                self.peer_count = 0
+                self._room_count_synced = False
                 self.online_friends.clear()
-                Clock.schedule_once(lambda dt: self._update_friends_btn_label(), 0)
                 self.net_mode_btn.text = "LAN Mode"
                 self.net_mode_btn.background_color = (0.1, 0.4, 0.15, 1)
                 if self.is_powered_on:
-                    self.lan_receiver.start(self._wire_channel())
-                self.lcd_status.text = status_msg or f"LAN: {self._current_room_label()}"
+                    wire_ch = self._wire_channel()
+                    self._start_lan_services(wire_ch)
+                    self.peer_count = self.lan_presence.room_peer_count(wire_ch, include_self=True)
+                else:
+                    self.peer_count = 0
+                Clock.schedule_once(lambda dt: self._update_friends_btn_label(), 0)
+                if self._friends_popup:
+                    Clock.schedule_once(lambda dt: self._refresh_friends_rows(), 0)
+                Clock.schedule_once(lambda dt: self._update_peer_ui(), 0)
+                if status_msg:
+                    self.lcd_status.text = status_msg
 
-        def _on_ws_message(self, data, opcode):
+        def _on_ws_message(self, data, opcode, gen=None):
             """Handle incoming WebSocket messages from the relay."""
             if opcode == 0x02:
                 self.cloud_receiver.handle_audio_packet(data)
@@ -1294,10 +1376,13 @@ if HAS_KIVY:
                     msg = json.loads(data.decode('utf-8'))
                     mtype = msg.get("type")
                     if mtype in ("joined", "peers"):
-                        if (msg.get("channel") == self._wire_channel()
-                                and msg.get("invite_code", "") == self.active_invite_code):
-                            count = msg.get("peers", msg.get("count", 1))
-                            Clock.schedule_once(lambda dt, c=count: self._set_peer_count(c), 0)
+                        msg_ch = msg.get("channel")
+                        msg_code = msg.get("invite_code", "")
+                        count = msg.get("peers", msg.get("count", 1))
+                        Clock.schedule_once(
+                            lambda dt, c=msg_ch, ic=msg_code, n=count, g=gen: self._set_peer_count(c, ic, n, g),
+                            0,
+                        )
                     elif mtype == "presence":
                         online = set(msg.get("online") or [])
                         Clock.schedule_once(lambda dt, o=online: self._on_presence_update(o), 0)
@@ -1328,10 +1413,15 @@ if HAS_KIVY:
                     pass
 
         @mainthread
-        def _set_peer_count(self, count):
-            self.peer_count = count
-            if self.net_mode == "cloud" and not self.is_transmitting:
-                self.reset_lcd_status(0)
+        def _set_peer_count(self, msg_ch, msg_code, count, gen=None):
+            if gen is not None and (gen != self._connect_gen or not self.want_cloud):
+                return
+            if msg_ch != self._wire_channel() or msg_code != self.active_invite_code:
+                return
+            self.peer_count = max(1, int(count))
+            self._room_count_synced = True
+            if self.net_mode == "cloud":
+                self._update_peer_ui()
 
         @mainthread
         def _on_ws_close(self, gen):
@@ -1340,6 +1430,14 @@ if HAS_KIVY:
             if not self.want_cloud:
                 return
             self.net_mode = "lan"
+            self.peer_count = 0
+            self._room_count_synced = False
+            self.online_friends.clear()
+            self._update_friends_btn_label()
+            if self._friends_popup:
+                self._refresh_friends_rows()
+            if hasattr(self, "online_label"):
+                self.online_label.text = "ONLINE: --"
             self.cloud_receiver.stop()
             self.ws_client = None
             self.net_mode_btn.text = "Reconnecting"
@@ -1383,6 +1481,7 @@ if HAS_KIVY:
                 "type": "join",
                 "channel": self._wire_channel(),
                 "device_id": self.fixed_id,
+                "session_id": self.session_id,
             }
             if self.active_invite_code:
                 payload["invite_code"] = self.active_invite_code
@@ -1390,13 +1489,25 @@ if HAS_KIVY:
 
         def _request_presence(self):
             ids = self.friends_store.friend_ids()
-            if ids and self.net_mode == "cloud":
-                self._send_cloud_json({"type": "presence", "ids": ids})
+            if self.net_mode == "cloud":
+                self._send_cloud_json({
+                    "type": "presence",
+                    "ids": ids,
+                    "channel": self._wire_channel(),
+                    "invite_code": self.active_invite_code,
+                })
+            elif self.net_mode == "lan" and self.is_powered_on and self.lan_presence.is_running:
+                self.online_friends = self.lan_presence.online_friend_ids(ids)
+                self._update_friends_btn_label()
+                if self._friends_popup:
+                    self._refresh_friends_rows()
+                self.lan_presence.probe_now()
 
         def _update_friends_btn_label(self):
-            total = len(self.friends_store.list_friends())
-            online = len(self.online_friends)
-            if total and self.net_mode == "cloud":
+            friend_ids = set(self.friends_store.friend_ids())
+            total = len(friend_ids)
+            online = len(self.online_friends & friend_ids)
+            if total and (self.net_mode == "cloud" or (self.net_mode == "lan" and self.is_powered_on and self.lan_presence.is_running)):
                 self.friends_btn.text = f"FRIENDS ({online}/{total})"
             else:
                 self.friends_btn.text = f"FRIENDS ({total})"
@@ -1681,7 +1792,8 @@ if HAS_KIVY:
                 self._friends_popup_status.text = msg
 
         def _on_presence_update(self, online_ids):
-            self.online_friends = online_ids
+            friend_ids = set(self.friends_store.friend_ids())
+            self.online_friends = set(online_ids) & friend_ids
             self._update_friends_btn_label()
             if self._friends_popup:
                 self._refresh_friends_rows()
@@ -1741,12 +1853,18 @@ if HAS_KIVY:
             if self.net_mode == "lan":
                 self.lan_receiver.stop()
                 if self.is_powered_on:
-                    self.lan_receiver.start(wire_ch)
+                    self._start_lan_services(wire_ch)
+                    self.peer_count = self.lan_presence.room_peer_count(wire_ch, include_self=True)
+                    if hasattr(self, "online_label"):
+                        self.online_label.text = f"ONLINE: {self.peer_count}"
             elif self.net_mode == "cloud":
                 self.cloud_receiver.channel = wire_ch
                 self.cloud_receiver.flush()
                 if self.is_powered_on and not self.cloud_receiver.running:
                     self.cloud_receiver.start(wire_ch)
+                self._room_count_synced = False
+                if hasattr(self, "online_label"):
+                    self.online_label.text = "ONLINE: ..."
                 self._send_cloud_join()
             self._restart_tx_if_active()
 
@@ -2399,8 +2517,11 @@ if HAS_KIVY:
 
         def _remove_friend(self, fid):
             self.friends_store.remove_friend(fid)
+            self.online_friends.discard(fid)
             self._update_friends_btn_label()
             self._refresh_friends_rows()
+            if self.net_mode == "cloud":
+                self._request_presence()
 
         def _send_friend_invite(self, target_id):
             fid = normalize_fixed_id(target_id)
@@ -2550,15 +2671,25 @@ if HAS_KIVY:
             wire_ch = self._wire_channel()
             if self.is_powered_on:
                 if self.net_mode == "lan":
-                    self.lan_receiver.start(wire_ch)
+                    self._start_lan_services(wire_ch)
+                    self._on_lan_presence_changed()
                 elif self.net_mode == "cloud":
                     self.cloud_receiver.start(wire_ch)
+                    self._update_peer_ui()
                 self.reset_lcd_status(0)
                 self.led_label.text = "* ON AIR"
             else:
                 self.on_ptt_release()
-                self.lan_receiver.stop()
+                self._stop_lan_services()
                 self.cloud_receiver.stop()
+                if self.net_mode == "lan":
+                    self.peer_count = 0
+                    self.online_friends.clear()
+                    self._update_friends_btn_label()
+                    if self._friends_popup:
+                        self._refresh_friends_rows()
+                    if hasattr(self, "online_label"):
+                        self.online_label.text = "OFFLINE"
                 self.lcd_status.text = "Muted / Standby"
                 self.led_label.text = "o OFF"
 
@@ -2619,14 +2750,18 @@ if HAS_KIVY:
             self.speaker_reset_event = Clock.schedule_once(self.reset_lcd_status, 1.8)
 
         def reset_lcd_status(self, dt):
+            self.speaker_reset_event = None
             if not self.is_powered_on:
                 self.lcd_status.text = "Muted / Standby"
             elif self.is_transmitting:
                 self.lcd_status.text = f">> TX+RX LIVE: {self._current_room_label()} <<"
             elif self.net_mode == "cloud":
-                self.lcd_status.text = f"CLOUD {self._current_room_label()} ({self.peer_count} online)"
+                cnt = str(self.peer_count) if self._room_count_synced else "..."
+                self.lcd_status.text = f"CLOUD {self._current_room_label()} ({cnt} online)"
+            elif self.is_connecting or (self.want_cloud and not self.lan_presence.is_running):
+                self.lcd_status.text = "Reconnecting to cloud relay..."
             else:
-                self.lcd_status.text = f"LAN {self._current_room_label()} (Local Wi-Fi)"
+                self.lcd_status.text = f"LAN {self._current_room_label()} ({self.peer_count} online)"
 
         def on_pause(self):
             # Release PTT and restore normal OS volume buttons while app is backgrounded
@@ -2644,6 +2779,11 @@ if HAS_KIVY:
             if platform == 'android':
                 _configure_media_keys(intercept_vol_up=True)
                 self._sync_android_media_vol_ui()
+            if self.net_mode == "cloud":
+                self._request_presence()
+            elif self.net_mode == "lan" and self.is_powered_on and self.lan_presence.is_running:
+                self.lan_presence.probe_now()
+                self._on_lan_presence_changed()
 
         def on_stop(self):
             self._stopping = True
@@ -2655,7 +2795,7 @@ if HAS_KIVY:
                 except Exception:
                     pass
             self.lan_transmitter.stop()
-            self.lan_receiver.stop()
+            self._stop_lan_services()
             self.cloud_transmitter.stop()
             self.cloud_receiver.stop()
             if self.ws_client:

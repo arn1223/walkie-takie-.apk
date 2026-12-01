@@ -9,11 +9,24 @@ import sys
 import json
 import time
 import zlib
+import socket
 import base64
 import random
 import threading
 import subprocess
 from xml.sax.saxutils import escape as _xml_escape
+
+from walkie_net import (
+    BASE_PORT,
+    BEACON_HEADER,
+    LAN_BEACON_INTERVAL,
+    LAN_DISCOVERY_PORT,
+    LAN_PEER_TTL,
+    MAGIC_HEADER,
+    PRES_HEADER,
+    TEXT_HEADER,
+    get_broadcast_targets,
+)
 
 ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 FIXED_ID_LEN = 4
@@ -347,3 +360,382 @@ def send_windows_notification(title: str, body: str) -> bool:
 
     threading.Thread(target=_dispatch, daemon=True).start()
     return True
+
+
+def encode_beacon_packet(
+    device_id: bytes,
+    fixed_id: str,
+    wire_ch: int,
+    bye: bool = False,
+    probe: bool = False,
+) -> bytes:
+    """Build a tiny LAN UDP presence beacon (b'BEAC' + dev_id(4) + ch(1) + JSON)."""
+    data = {
+        "id": normalize_fixed_id(fixed_id),
+        "ch": int(wire_ch),
+        "bye": bool(bye),
+    }
+    if probe:
+        data["probe"] = True
+    payload = json.dumps(data).encode("utf-8")
+    return BEACON_HEADER + device_id[:4].ljust(4, b"?") + bytes([max(0, min(255, int(wire_ch)))]) + payload
+
+
+def decode_beacon_packet_ex(packet: bytes) -> tuple[str, int, bool, bool] | None:
+    """Decode a b'BEAC'/b'PRES' UDP packet into (fixed_id, wire_channel, is_bye, is_probe) or None."""
+    if not packet or len(packet) < 10 or packet[:4] not in (BEACON_HEADER, PRES_HEADER):
+        return None
+    try:
+        info = json.loads(packet[9:].decode("utf-8"))
+        pid = normalize_fixed_id(info.get("id") or packet[4:8])
+        if not pid:
+            return None
+        ch = int(info.get("ch", packet[8]))
+        bye = bool(info.get("bye", False))
+        probe = bool(info.get("probe", False))
+        return pid, ch, bye, probe
+    except Exception:
+        return None
+
+
+def decode_beacon_packet(packet: bytes) -> tuple[str, int, bool] | None:
+    """Decode a b'BEAC' UDP packet into (fixed_id, wire_channel, is_bye) or None."""
+    decoded = decode_beacon_packet_ex(packet)
+    if decoded is None:
+        return None
+    pid, ch, bye, _ = decoded
+    return pid, ch, bye
+
+
+class PeerPresenceTracker:
+    """Thread-safe tracker for active LAN peers per wire channel and friend presence."""
+
+    def __init__(self, self_id: str, ttl_seconds: float = 11.0):
+        self.self_id = normalize_fixed_id(self_id)
+        self.ttl_seconds = float(ttl_seconds)
+        self._lock = threading.Lock()
+        self._peers: dict[str, tuple[int, float]] = {}
+
+    def _prune_locked(self, now: float):
+        cutoff = now - self.ttl_seconds
+        stale = [pid for pid, (_, ts) in self._peers.items() if ts < cutoff]
+        for pid in stale:
+            self._peers.pop(pid, None)
+
+    def record_beacon(self, raw_id: str, wire_ch: int, bye: bool = False, now: float | None = None) -> bool:
+        """Record or remove a peer beacon. Returns True if peer/channel membership changed."""
+        pid = normalize_fixed_id(raw_id)
+        if not pid or pid == self.self_id:
+            return False
+        ts = time.monotonic() if now is None else float(now)
+        ch_int = int(wire_ch)
+        with self._lock:
+            self._prune_locked(ts)
+            prev = self._peers.get(pid)
+            if bye:
+                if prev is not None and (ch_int == 0 or prev[0] == ch_int):
+                    self._peers.pop(pid, None)
+                    return True
+                return False
+            self._peers[pid] = (ch_int, ts)
+            return prev is None or prev[0] != ch_int
+
+    def prune(self, now: float | None = None) -> bool:
+        """Remove expired peers and return True if any were dropped."""
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            before = len(self._peers)
+            self._prune_locked(ts)
+            return len(self._peers) != before
+
+    def room_peer_count(self, wire_ch: int, include_self: bool = True, now: float | None = None) -> int:
+        ts = time.monotonic() if now is None else float(now)
+        ch_int = int(wire_ch)
+        with self._lock:
+            self._prune_locked(ts)
+            others = sum(1 for ch, _ in self._peers.values() if ch == ch_int)
+        return (1 + others) if include_self else others
+
+    def online_ids(self, candidate_ids=None, now: float | None = None) -> set[str]:
+        ts = time.monotonic() if now is None else float(now)
+        with self._lock:
+            self._prune_locked(ts)
+            active = set(self._peers.keys())
+        if candidate_ids is None:
+            return active
+        wanted = {normalize_fixed_id(cid) for cid in candidate_ids}
+        wanted.discard("")
+        return active & wanted
+
+    def clear(self):
+        with self._lock:
+            self._peers.clear()
+
+
+class LanPresenceService:
+    """Background LAN UDP presence broadcaster & listener across all rooms."""
+
+    def __init__(
+        self,
+        device_id: bytes,
+        fixed_id: str,
+        on_change=None,
+        ttl_seconds: float = LAN_PEER_TTL,
+        beacon_interval: float = LAN_BEACON_INTERVAL,
+        discovery_port: int = LAN_DISCOVERY_PORT,
+        base_port: int = BASE_PORT,
+        targets_fn=None,
+    ):
+        self.device_id = device_id
+        self.tracker = PeerPresenceTracker(fixed_id, ttl_seconds=ttl_seconds)
+        self.on_change = on_change
+        self.beacon_interval = float(beacon_interval)
+        self.discovery_port = int(discovery_port)
+        self.base_port = int(base_port)
+        self._targets_fn = targets_fn or get_broadcast_targets
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._running = False
+        self._wire_ch = 1
+        self._sock = None
+        self._send_sock = None
+        self._bound_discovery = False
+        self._recv_thread = None
+        self._tick_thread = None
+        self._last_probe_reply: dict[str, float] = {}
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def _notify_change(self):
+        cb = self.on_change
+        if cb:
+            try:
+                cb()
+            except Exception as e:
+                print(f"[LAN Presence] Callback error: {e}")
+
+    def _send_to_targets(self, sock, pkt: bytes, port: int):
+        for addr, p in self._targets_fn(port):
+            try:
+                sock.sendto(pkt, (addr, p))
+            except Exception:
+                pass
+
+    def _send_beacon(
+        self,
+        wire_ch: int,
+        bye: bool = False,
+        probe: bool = False,
+        dest_addr: tuple[str, int] | None = None,
+        extra_room_ch: int | None = None,
+    ):
+        pkt = encode_beacon_packet(
+            self.device_id,
+            self.tracker.self_id,
+            wire_ch,
+            bye=bye,
+            probe=probe,
+        )
+        sock = self._send_sock or self._sock
+        tmp_sock = None
+        if sock is None:
+            try:
+                tmp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                tmp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                sock = tmp_sock
+            except Exception:
+                return
+        try:
+            if dest_addr is not None:
+                try:
+                    sock.sendto(pkt, dest_addr)
+                except Exception:
+                    pass
+                return
+            self._send_to_targets(sock, pkt, self.discovery_port)
+            room_ch = extra_room_ch if extra_room_ch is not None else int(wire_ch)
+            if room_ch > 0:
+                self._send_to_targets(sock, pkt, self.base_port + room_ch)
+        finally:
+            if tmp_sock is not None:
+                try:
+                    tmp_sock.close()
+                except Exception:
+                    pass
+
+    def _handle_beacon(self, pid: str, ch: int, bye: bool, probe: bool, addr=None):
+        if not pid or pid == self.tracker.self_id:
+            return
+        changed = self.tracker.record_beacon(pid, ch, bye=bye)
+        if probe and not bye and self._running:
+            now = time.monotonic()
+            with self._lock:
+                prev_reply = self._last_probe_reply.get(pid, 0.0)
+                should_reply = (now - prev_reply) >= 0.4
+                if should_reply:
+                    self._last_probe_reply[pid] = now
+                my_ch = self._wire_ch
+            if should_reply:
+                sender_ip = addr[0] if (addr and isinstance(addr, tuple) and addr[0]) else ""
+                if sender_ip:
+                    self._send_beacon(my_ch, bye=False, probe=False, dest_addr=(sender_ip, self.discovery_port))
+                    if ch > 0:
+                        self._send_beacon(my_ch, bye=False, probe=False, dest_addr=(sender_ip, self.base_port + ch))
+                else:
+                    self._send_beacon(my_ch, bye=False, probe=False)
+        if changed:
+            self._notify_change()
+
+    def observe_packet(self, packet: bytes, listen_ch: int, addr=None) -> bool:
+        """Process a packet from a room UDP socket. Returns True if consumed as a beacon."""
+        if not packet or len(packet) < 9:
+            return False
+        if packet[:4] in (BEACON_HEADER, PRES_HEADER):
+            decoded = decode_beacon_packet_ex(packet)
+            if decoded and self._running:
+                self._handle_beacon(*decoded, addr=addr)
+            return True
+        if packet[:4] in (MAGIC_HEADER, TEXT_HEADER):
+            pid = normalize_fixed_id(packet[4:8])
+            pkt_ch = packet[8]
+            if self._running and pid and pid != self.tracker.self_id and pkt_ch == listen_ch:
+                if self.tracker.record_beacon(pid, pkt_ch, bye=False):
+                    self._notify_change()
+        return False
+
+    def start(self, wire_ch: int):
+        with self._lock:
+            if self._running:
+                already = True
+                self._wire_ch = int(wire_ch)
+            else:
+                already = False
+                self._wire_ch = int(wire_ch)
+                self.tracker.clear()
+                self._last_probe_reply.clear()
+                self._stop_event.clear()
+                self._running = True
+
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                if hasattr(socket, "SIO_UDP_CONNRESET"):
+                    try:
+                        sock.ioctl(socket.SIO_UDP_CONNRESET, False)
+                    except Exception:
+                        pass
+                sock.settimeout(0.8)
+                try:
+                    sock.bind(("", self.discovery_port))
+                    self._bound_discovery = True
+                except Exception as e:
+                    print(f"[LAN Presence] Discovery port {self.discovery_port} busy ({e}); using room socket")
+                    self._bound_discovery = False
+                self._sock = sock
+
+                send_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                send_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                self._send_sock = send_sock
+
+                if self._bound_discovery:
+                    self._recv_thread = threading.Thread(target=self._recv_loop, daemon=True)
+                    self._recv_thread.start()
+                self._tick_thread = threading.Thread(target=self._tick_loop, daemon=True)
+                self._tick_thread.start()
+
+        self._send_beacon(int(wire_ch), bye=False, probe=True)
+        self._notify_change()
+        if already:
+            return
+
+    def set_channel(self, wire_ch: int):
+        with self._lock:
+            self._wire_ch = int(wire_ch)
+            active = self._running
+        if active:
+            self._send_beacon(int(wire_ch), bye=False, probe=True)
+            self._notify_change()
+
+    def probe_now(self):
+        with self._lock:
+            active = self._running
+            ch = self._wire_ch
+        if active:
+            self._send_beacon(ch, bye=False, probe=True)
+
+    def stop(self):
+        with self._lock:
+            if not self._running:
+                return
+            self._running = False
+            last_ch = self._wire_ch
+            self._stop_event.set()
+            sock = self._sock
+            send_sock = self._send_sock
+            recv_t = self._recv_thread
+            tick_t = self._tick_thread
+
+        for _ in range(2):
+            self._send_beacon(0, bye=True, probe=False, extra_room_ch=last_ch)
+
+        with self._lock:
+            self._sock = None
+            self._send_sock = None
+            self._recv_thread = None
+            self._tick_thread = None
+            self._bound_discovery = False
+            self._last_probe_reply.clear()
+
+        for s in (sock, send_sock):
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        cur = threading.current_thread()
+        for t in (recv_t, tick_t):
+            if t and t.is_alive() and t is not cur:
+                t.join(timeout=1.0)
+        self.tracker.clear()
+
+    def _recv_loop(self):
+        while self._running:
+            sock = self._sock
+            if sock is None:
+                break
+            try:
+                packet, addr = sock.recvfrom(1024)
+            except (socket.timeout, TimeoutError, ConnectionResetError):
+                continue
+            except OSError:
+                if not self._running:
+                    break
+                continue
+            except Exception:
+                continue
+            decoded = decode_beacon_packet_ex(packet)
+            if decoded:
+                self._handle_beacon(*decoded, addr=addr)
+
+    def _tick_loop(self):
+        last_beacon = time.monotonic()
+        while not self._stop_event.wait(1.0):
+            if not self._running:
+                break
+            now = time.monotonic()
+            if now - last_beacon >= self.beacon_interval:
+                with self._lock:
+                    ch = self._wire_ch
+                self._send_beacon(ch, bye=False, probe=False)
+                last_beacon = now
+            if self.tracker.prune():
+                self._notify_change()
+
+    def room_peer_count(self, wire_ch: int, include_self: bool = True) -> int:
+        return self.tracker.room_peer_count(wire_ch, include_self=include_self)
+
+    def online_friend_ids(self, friend_ids=None) -> set[str]:
+        return self.tracker.online_ids(friend_ids)

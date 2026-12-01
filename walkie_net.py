@@ -24,7 +24,12 @@ BUFFER_SIZE = CHUNK_SIZE * DTYPE_BYTES
 
 MAGIC_HEADER = b'WALK'
 TEXT_HEADER = b'TEXT'
+PRES_HEADER = b'PRES'
+BEACON_HEADER = b'BEAC'
 BASE_PORT = 50000
+LAN_DISCOVERY_PORT = BASE_PORT
+LAN_BEACON_INTERVAL = 2.5
+LAN_PEER_TTL = 10.0
 
 DEFAULT_RELAY_URL = "wss://walkie-takie-relay.onrender.com/ws"
 
@@ -178,35 +183,54 @@ def normalize_relay_url(url):
     return url
 
 
+def _local_ipv4_addresses():
+    """Collect active local non-loopback IPv4 addresses without requiring internet access."""
+    addrs = []
+    seen = set()
+
+    def _add(ip):
+        if ip and not ip.startswith("127.") and ip not in seen:
+            parts = ip.split(".")
+            if len(parts) == 4:
+                seen.add(ip)
+                addrs.append(ip)
+
+    for probe in (('10.255.255.255', 1), ('8.8.8.8', 80)):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.settimeout(0.5)
+            s.connect(probe)
+            _add(s.getsockname()[0])
+        except Exception:
+            pass
+        finally:
+            s.close()
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            _add(info[4][0])
+    except Exception:
+        pass
+    return addrs
+
+
 def get_broadcast_targets(port):
     """Return LAN UDP broadcast targets for zero-config local discovery."""
     targets = [('255.255.255.255', port)]
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(1.0)
-        s.connect(('8.8.8.8', 80))
-        ip = s.getsockname()[0]
-        s.close()
+    seen = {'255.255.255.255'}
+    for ip in _local_ipv4_addresses():
         parts = ip.split('.')
-        if len(parts) == 4:
-            targets.append((f"{parts[0]}.{parts[1]}.{parts[2]}.255", port))
-    except Exception:
-        pass
+        bcast = f"{parts[0]}.{parts[1]}.{parts[2]}.255"
+        if bcast not in seen:
+            seen.add(bcast)
+            targets.append((bcast, port))
     return targets
 
 
 def get_my_ip():
     """Return local LAN IP address."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.settimeout(1.0)
-        s.connect(('8.8.8.8', 80))
-        ip = s.getsockname()[0]
-    except Exception:
-        ip = '127.0.0.1'
-    finally:
-        s.close()
-    return ip
+    addrs = _local_ipv4_addresses()
+    return addrs[0] if addrs else '127.0.0.1'
 
 
 def _create_ssl_context():
@@ -237,7 +261,7 @@ def _create_ssl_context():
 class SimpleWebSocket:
     """Thread-safe RFC 6455 WebSocket client using raw sockets with keepalive pings."""
 
-    def __init__(self, url, on_message=None, on_close=None, on_error=None):
+    def __init__(self, url, on_message=None, on_close=None, on_error=None, ping_interval=10.0, rx_timeout=26.0):
         self.url = normalize_relay_url(url)
         self.on_message = on_message
         self.on_close = on_close
@@ -249,9 +273,13 @@ class SimpleWebSocket:
         self._ping_thread = None
         self._send_lock = threading.Lock()
         self._state_lock = threading.Lock()
+        self._stop_event = threading.Event()
         self._recv_buf = b""
         self._manual_close = False
         self._close_notified = False
+        self._ping_interval = float(ping_interval)
+        self._rx_timeout = float(rx_timeout)
+        self._last_rx_time = 0.0
         self._host = ""
         self._port = 443
         self._path = "/"
@@ -331,8 +359,8 @@ class SimpleWebSocket:
             if "101" not in status_line:
                 raise ConnectionError(f"HTTP {status_line}")
 
-            # Use TCP keepalive + socket read timeout fallback cleanly
-            self.sock.settimeout(None)
+            # Use TCP keepalive + bounded socket timeout so half-open links time out cleanly
+            self.sock.settimeout(min(5.0, max(0.1, self._rx_timeout / 2.0)))
             try:
                 self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             except Exception:
@@ -342,6 +370,8 @@ class SimpleWebSocket:
             except Exception:
                 pass
 
+            self._stop_event.clear()
+            self._last_rx_time = time.monotonic()
             self.connected = True
             self._recv_thread = threading.Thread(target=self._recv_loop, daemon=True)
             self._recv_thread.start()
@@ -458,11 +488,7 @@ class SimpleWebSocket:
 
     def _ping_loop(self):
         """Send periodic WebSocket pings so NAT/Cloudflare/mobile carriers don't drop idle links."""
-        while self.connected:
-            for _ in range(20):
-                if not self.connected:
-                    return
-                time.sleep(1.0)
+        while self.connected and not self._stop_event.wait(self._ping_interval):
             if self.connected:
                 self._send_frame(b'ping', opcode=0x09)
 
@@ -473,6 +499,7 @@ class SimpleWebSocket:
                 data = self._read_frame()
                 if data is None:
                     break
+                self._last_rx_time = time.monotonic()
                 opcode, payload = data
                 if opcode == 0x08:  # Close
                     break
@@ -502,11 +529,19 @@ class SimpleWebSocket:
             self._recv_buf = self._recv_buf[take:]
         while len(buf) < n:
             sock = self.sock
-            if not sock:
+            if not sock or not self.connected:
                 return None
-            chunk = sock.recv(n - len(buf))
+            try:
+                chunk = sock.recv(n - len(buf))
+            except (socket.timeout, TimeoutError):
+                if not self.connected or self._manual_close:
+                    return None
+                if time.monotonic() - self._last_rx_time > self._rx_timeout:
+                    raise ConnectionError("WebSocket keepalive timeout")
+                continue
             if not chunk:
                 return None
+            self._last_rx_time = time.monotonic()
             buf.extend(chunk)
         return bytes(buf)
 
@@ -550,6 +585,7 @@ class SimpleWebSocket:
 
     def _close_internal(self):
         should_notify = False
+        self._stop_event.set()
         with self._state_lock:
             self.connected = False
             if self.sock:
