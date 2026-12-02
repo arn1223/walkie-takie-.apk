@@ -1619,18 +1619,63 @@ if HAS_KIVY:
 
         def _chat_target_label(self):
             if not self.chat_target_id:
-                return f"To: {self._current_room_label()}"
-            return f"DM: {self.friends_store.display_name(self.chat_target_id)}"
+                return f"Group: {self._current_room_label()}"
+            return f"Chat: {self.friends_store.display_name(self.chat_target_id)}"
 
-        def _cycle_chat_target(self):
-            ids = [""] + self.friends_store.friend_ids()
-            try:
-                idx = ids.index(self.chat_target_id)
-                self.chat_target_id = ids[(idx + 1) % len(ids)]
-            except ValueError:
-                self.chat_target_id = ""
+        def _chat_item_matches_target(self, item):
+            if not self.chat_target_id:
+                return not item.get("dm")
+            return bool(item.get("dm")) and (
+                item.get("from") == self.chat_target_id or item.get("to") == self.chat_target_id
+            )
+
+        def _select_chat_target(self, target_id):
+            self.chat_target_id = target_id or ""
             if self._chat_target_btn:
                 self._chat_target_btn.text = self._chat_target_label()
+            self._refresh_chat_rows()
+
+        def _open_chat_picker(self):
+            box = BoxLayout(orientation='vertical', spacing=dp(6), padding=dp(8))
+            scroll = ScrollView(size_hint_y=1.0)
+            lst = BoxLayout(orientation='vertical', spacing=dp(6), size_hint_y=None)
+            lst.bind(minimum_height=lst.setter('height'))
+            scroll.add_widget(lst)
+            box.add_widget(scroll)
+            popup = Popup(title="Choose Chat (Group or Friend)", content=box, size_hint=(0.88, 0.72))
+
+            def _pick(tid):
+                popup.dismiss()
+                self._select_chat_target(tid)
+
+            grp_btn = Button(
+                text=f"Group: {self._current_room_label()}",
+                size_hint_y=None, height=dp(44), font_size='14sp', bold=True,
+                background_color=(0.0, 0.36, 0.29, 1) if not self.chat_target_id else (0.16, 0.22, 0.26, 1)
+            )
+            grp_btn.bind(on_release=lambda *a: _pick(""))
+            lst.add_widget(grp_btn)
+
+            online_ids = set(getattr(self, "online_friend_ids", []) or [])
+            for fr in self.friends_store.list_friends():
+                fid = fr["id"]
+                name = fr.get("name") or fid
+                status = "Online" if fid in online_ids else "Offline"
+                btn = Button(
+                    text=f"{name} ({fid}) • {status}",
+                    size_hint_y=None, height=dp(44), font_size='13sp',
+                    background_color=(0.0, 0.36, 0.29, 1) if self.chat_target_id == fid else (0.125, 0.173, 0.20, 1)
+                )
+                btn.bind(on_release=lambda *a, target=fid: _pick(target))
+                lst.add_widget(btn)
+
+            btn_close = Button(text="Cancel", size_hint_y=None, height=dp(40), background_color=(0.30, 0.32, 0.38, 1))
+            btn_close.bind(on_release=lambda *a: popup.dismiss())
+            box.add_widget(btn_close)
+            popup.open()
+
+        def _cycle_chat_target(self):
+            self._open_chat_picker()
 
         def _insert_tag_into_chat(self):
             friends = self.friends_store.list_friends()
@@ -1716,7 +1761,14 @@ if HAS_KIVY:
             box.add_widget(top_row)
 
             self._chat_scroll = ScrollView(size_hint_y=1.0)
-            self._chat_box = BoxLayout(orientation='vertical', spacing=dp(6), size_hint_y=None, padding=[dp(4), dp(4)])
+            with self._chat_scroll.canvas.before:
+                Color(0.043, 0.078, 0.102, 1)
+                self._chat_bg_rect = RoundedRectangle(pos=self._chat_scroll.pos, size=self._chat_scroll.size, radius=[dp(8)])
+            self._chat_scroll.bind(
+                pos=lambda inst, v: setattr(self._chat_bg_rect, 'pos', v),
+                size=lambda inst, v: setattr(self._chat_bg_rect, 'size', v),
+            )
+            self._chat_box = BoxLayout(orientation='vertical', spacing=dp(8), size_hint_y=None, padding=[dp(8), dp(8)])
             self._chat_box.bind(minimum_height=self._chat_box.setter('height'))
             self._chat_scroll.add_widget(self._chat_box)
             box.add_widget(self._chat_scroll)
@@ -1759,9 +1811,11 @@ if HAS_KIVY:
             if not self._chat_box:
                 return
             self._chat_box.clear_widgets()
-            if not self.chat_history:
+            visible = [item for item in self.chat_history if self._chat_item_matches_target(item)]
+            if not visible:
+                target_name = self.friends_store.display_name(self.chat_target_id) if self.chat_target_id else self._current_room_label()
                 empty = Label(
-                    text="No messages yet.\nSend a room chat, DM a friend, or use @FriendID!",
+                    text=f"No messages in {target_name} yet.\nTap the top button to switch between Group and Friends.",
                     size_hint_y=None, height=dp(60), halign='center', font_size='13sp'
                 )
                 self._chat_box.add_widget(empty)
@@ -1773,22 +1827,47 @@ if HAS_KIVY:
                 "peer_dm": (0.65, 0.85, 1.0, 1),
                 "tag": (1.0, 0.72, 0.22, 1),
             }
-            for item in self.chat_history:
+            for item in visible:
                 is_mine = item["kind"].startswith("me_")
+                is_tag = item["kind"] == "tag"
+                bubble_bg = (0.0, 0.36, 0.29, 1) if is_mine else ((0.28, 0.20, 0.08, 1) if is_tag else (0.125, 0.173, 0.20, 1))
+                row = BoxLayout(orientation='horizontal', size_hint_y=None, height=dp(44), spacing=dp(6))
+                if is_mine:
+                    row.add_widget(Widget(size_hint_x=0.18))
+                bubble = BoxLayout(
+                    orientation='vertical', size_hint_x=0.82, size_hint_y=None,
+                    padding=[dp(10), dp(6), dp(10), dp(6)], spacing=dp(2)
+                )
+                with bubble.canvas.before:
+                    Color(*bubble_bg)
+                    rect = RoundedRectangle(pos=bubble.pos, size=bubble.size, radius=[dp(12)])
+                bubble.bind(
+                    pos=lambda inst, v, r=rect: setattr(r, 'pos', v),
+                    size=lambda inst, v, r=rect: setattr(r, 'size', v),
+                )
                 lbl = Label(
                     text=item["line"],
-                    color=colors.get(item["kind"], (1, 1, 1, 1)),
-                    halign='right' if is_mine else 'left',
+                    color=colors.get(item["kind"], (0.94, 0.96, 0.98, 1)),
+                    halign='left',
                     valign='middle',
                     font_size='13sp',
                     size_hint_y=None,
-                    height=dp(36),
+                    height=dp(28),
                 )
+                def _sync_h(inst, sz, b=bubble, r=row):
+                    h = max(dp(30), sz[1] + dp(14))
+                    inst.height = h
+                    b.height = h + dp(12)
+                    r.height = b.height
                 lbl.bind(
-                    width=lambda inst, w: setattr(inst, 'text_size', (max(100, w - dp(12)), None)),
-                    texture_size=lambda inst, sz: setattr(inst, 'height', max(dp(34), sz[1] + dp(10))),
+                    width=lambda inst, w: setattr(inst, 'text_size', (max(100, w - dp(4)), None)),
+                    texture_size=_sync_h,
                 )
-                self._chat_box.add_widget(lbl)
+                bubble.add_widget(lbl)
+                row.add_widget(bubble)
+                if not is_mine:
+                    row.add_widget(Widget(size_hint_x=0.18))
+                self._chat_box.add_widget(row)
             if self._chat_scroll:
                 self._chat_scroll.scroll_y = 0
 

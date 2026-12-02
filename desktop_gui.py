@@ -381,11 +381,28 @@ class DesktopWalkieGUI:
         )
         self.chat_text_widget.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         chat_sb.config(command=self.chat_text_widget.yview)
-        self.chat_text_widget.tag_configure("me_room", foreground="#7CF096")
-        self.chat_text_widget.tag_configure("me_dm", foreground="#5EE8D8")
-        self.chat_text_widget.tag_configure("peer_room", foreground="#E8EAF0")
-        self.chat_text_widget.tag_configure("peer_dm", foreground="#7DB9FF")
-        self.chat_text_widget.tag_configure("tag", foreground="#FFB84D", font=("Consolas", 9, "bold"))
+        self.chat_text_widget.configure(bg="#0B141A", padx=8, pady=6)
+        self.chat_text_widget.tag_configure(
+            "me_room", foreground="#E9EDEF", background="#005C4B",
+            justify="right", lmargin1=70, lmargin2=70, rmargin=8, spacing1=4, spacing3=4
+        )
+        self.chat_text_widget.tag_configure(
+            "me_dm", foreground="#D9FDD3", background="#005C4B",
+            justify="right", lmargin1=70, lmargin2=70, rmargin=8, spacing1=4, spacing3=4
+        )
+        self.chat_text_widget.tag_configure(
+            "peer_room", foreground="#E9EDEF", background="#202C33",
+            justify="left", lmargin1=8, lmargin2=8, rmargin=70, spacing1=4, spacing3=4
+        )
+        self.chat_text_widget.tag_configure(
+            "peer_dm", foreground="#A5D8FF", background="#202C33",
+            justify="left", lmargin1=8, lmargin2=8, rmargin=70, spacing1=4, spacing3=4
+        )
+        self.chat_text_widget.tag_configure(
+            "tag", foreground="#FFD166", background="#3B2A14",
+            font=("Consolas", 9, "bold"), justify="left",
+            lmargin1=8, lmargin2=8, rmargin=70, spacing1=4, spacing3=4
+        )
 
         chat_foot = tk.Frame(chat_pane, bg="#171920")
         chat_foot.pack(fill=tk.X, padx=6, pady=(0, 8))
@@ -897,7 +914,7 @@ class DesktopWalkieGUI:
         if incoming and self.root.focus_get() != getattr(self, "chat_entry", None):
             self.chat_unread += 1
         self._update_chat_btn_label()
-        if hasattr(self, "chat_text_widget"):
+        if hasattr(self, "chat_text_widget") and self._chat_item_matches_target(entry):
             self.chat_text_widget.configure(state=tk.NORMAL)
             self.chat_text_widget.insert(tk.END, entry["line"] + "\n", entry["kind"])
             self.chat_text_widget.see(tk.END)
@@ -975,18 +992,56 @@ class DesktopWalkieGUI:
 
     def _chat_target_label(self):
         if not self.chat_target_id:
-            return f"To: {self._current_room_label()}"
-        return f"DM: {self.friends_store.display_name(self.chat_target_id)}"
+            return f"Group: {self._current_room_label()}"
+        return f"Chat: {self.friends_store.display_name(self.chat_target_id)}"
 
-    def _cycle_chat_target(self):
-        ids = [""] + self.friends_store.friend_ids()
-        try:
-            idx = ids.index(self.chat_target_id)
-            self.chat_target_id = ids[(idx + 1) % len(ids)]
-        except ValueError:
-            self.chat_target_id = ""
+    def _chat_item_matches_target(self, item):
+        if not self.chat_target_id:
+            return not item.get("dm")
+        return bool(item.get("dm")) and (
+            item.get("from") == self.chat_target_id or item.get("to") == self.chat_target_id
+        )
+
+    def _rerender_chat_widget(self):
+        if not hasattr(self, "chat_text_widget"):
+            return
+        self.chat_text_widget.configure(state=tk.NORMAL)
+        self.chat_text_widget.delete("1.0", tk.END)
+        for item in self.chat_history:
+            if self._chat_item_matches_target(item):
+                self.chat_text_widget.insert(tk.END, item["line"] + "\n", item["kind"])
+        self.chat_text_widget.see(tk.END)
+        self.chat_text_widget.configure(state=tk.DISABLED)
+
+    def _select_chat_target(self, target_id):
+        self.chat_target_id = target_id or ""
         if hasattr(self, "chat_target_btn"):
             self.chat_target_btn.configure(text=self._chat_target_label())
+        self._rerender_chat_widget()
+
+    def _cycle_chat_target(self):
+        menu = tk.Menu(self.root, tearoff=0, bg="#202C33", fg="#E9EDEF", activebackground="#005C4B", activeforeground="#FFFFFF")
+        menu.add_command(
+            label=f"Group: {self._current_room_label()}",
+            command=lambda: self._select_chat_target("")
+        )
+        friends = self.friends_store.list_friends()
+        if friends:
+            menu.add_separator()
+            online_ids = set(getattr(self, "online_friend_ids", []) or [])
+            for fr in friends:
+                fid = fr["id"]
+                name = fr.get("name") or fid
+                status = "Online" if fid in online_ids else "Offline"
+                menu.add_command(
+                    label=f"{name} ({fid}) • {status}",
+                    command=lambda target=fid: self._select_chat_target(target)
+                )
+        try:
+            btn = self.chat_target_btn
+            menu.tk_popup(btn.winfo_rootx(), btn.winfo_rooty() + btn.winfo_height())
+        finally:
+            menu.grab_release()
 
     def _insert_tag_into_chat(self):
         friends = self.friends_store.list_friends()
@@ -1172,13 +1227,30 @@ class DesktopWalkieGUI:
             padx=10, pady=5, font=("Consolas", 9, "bold"), command=self.open_qr_scan_window
         ).pack(fill=tk.X)
 
+        def _attach_placeholder(entry, var, placeholder, normal_fg):
+            if not var.get():
+                var.set(placeholder)
+                entry.configure(fg="#7A8290")
+            def _on_in(_e):
+                if var.get() == placeholder:
+                    var.set("")
+                    entry.configure(fg=normal_fg)
+            def _on_out(_e):
+                if not var.get().strip():
+                    var.set(placeholder)
+                    entry.configure(fg="#7A8290")
+            entry.bind("<FocusIn>", _on_in)
+            entry.bind("<FocusOut>", _on_out)
+
         code_row = tk.Frame(win, bg=COLOR_BG)
         code_row.pack(fill=tk.X, padx=pad, pady=4)
         self._code_var = tk.StringVar(value=self.active_invite_code)
-        tk.Entry(
+        code_entry = tk.Entry(
             code_row, textvariable=self._code_var, fg="#CCFFCC", bg="#1F2026",
             insertbackground="#00FF00", bd=0, font=("Consolas", 10), width=14
-        ).pack(side=tk.LEFT, fill=tk.Y, ipady=4, padx=(0, 4))
+        )
+        code_entry.pack(side=tk.LEFT, fill=tk.Y, ipady=4, padx=(0, 4))
+        _attach_placeholder(code_entry, self._code_var, "Room Code", "#CCFFCC")
         tk.Button(
             code_row, text="New", bg="#9E5B08", fg="#FFFFFF", bd=0, padx=8, pady=4,
             font=("Consolas", 9, "bold"), command=self._create_new_invite_code
@@ -1196,14 +1268,18 @@ class DesktopWalkieGUI:
         add_row.pack(fill=tk.X, padx=pad, pady=(4, 8))
         fid_var = tk.StringVar()
         name_var = tk.StringVar()
-        tk.Entry(
+        fid_entry = tk.Entry(
             add_row, textvariable=fid_var, fg="#FFFFFF", bg="#1F2026",
             insertbackground="#00FF00", bd=0, font=("Consolas", 10), width=8
-        ).pack(side=tk.LEFT, ipady=4, padx=(0, 4))
-        tk.Entry(
+        )
+        fid_entry.pack(side=tk.LEFT, ipady=4, padx=(0, 4))
+        _attach_placeholder(fid_entry, fid_var, "ID (4)", "#FFFFFF")
+        name_entry = tk.Entry(
             add_row, textvariable=name_var, fg="#DDDDDD", bg="#1F2026",
             insertbackground="#00FF00", bd=0, font=("Consolas", 10), width=12
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=4, padx=(0, 4))
+        )
+        name_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=4, padx=(0, 4))
+        _attach_placeholder(name_entry, name_var, "Name (optional)", "#DDDDDD")
         tk.Button(
             add_row, text="+Add", bg="#267340", fg="#FFFFFF", bd=0, padx=8, pady=4,
             font=("Consolas", 9, "bold"),
