@@ -1,0 +1,5 @@
+services:
+  - type: web
+    name: retro-walkie-talkie-site
+    runtime: static
+    staticPublishPath: .
