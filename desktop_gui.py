@@ -8,6 +8,7 @@ import os
 import queue
 import socket
 import threading
+import time
 import sys
 import tkinter as tk
 from tkinter import filedialog, font as tkfont
