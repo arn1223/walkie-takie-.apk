@@ -26,6 +26,7 @@ jobs:
       - name: Build standalone executable
         run: >-
           pyinstaller --clean --noconfirm --onefile --windowed
+          --exclude-module PIL._avif
           --specpath build --workpath build/pyinstaller --distpath dist
           --name RetroWalkieTalkie
           --collect-all sounddevice
