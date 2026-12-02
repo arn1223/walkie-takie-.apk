@@ -789,6 +789,23 @@ if HAS_KIVY:
                 except Exception as e:
                     print(f"Permissions request error: {e}")
                 try:
+                    BuildVersion = autoclass('android.os.Build$VERSION')
+                    if BuildVersion.SDK_INT >= 23:
+                        PythonActivity = autoclass('org.kivy.android.PythonActivity')
+                        Context = autoclass('android.content.Context')
+                        Intent = autoclass('android.content.Intent')
+                        Settings = autoclass('android.provider.Settings')
+                        Uri = autoclass('android.net.Uri')
+                        act = PythonActivity.mActivity
+                        pkg = act.getPackageName()
+                        pm = act.getSystemService(Context.POWER_SERVICE)
+                        if pm and not pm.isIgnoringBatteryOptimizations(pkg):
+                            intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                            intent.setData(Uri.parse(f"package:{pkg}"))
+                            act.startActivity(intent)
+                except Exception as e:
+                    print(f"Battery optimization request error: {e}")
+                try:
                     PythonActivity = autoclass('org.kivy.android.PythonActivity')
                     Context = autoclass('android.content.Context')
                     wifi = PythonActivity.mActivity.getSystemService(Context.WIFI_SERVICE)
