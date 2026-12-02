@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build APK (${{ matrix.arch }})
@@ -81,4 +84,15 @@ jobs:
         with:
           name: ptt-walkie-talkie-${{ matrix.arch }}-apk
           path: bin/*.apk
+
+      - name: Rename APK for Latest Release
+        if: github.ref == 'refs/heads/main'
+        run: cp bin/*.apk RetroWalkieTalkie-${{ matrix.arch }}.apk
+
+      - name: Publish APK to Latest Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          files: RetroWalkieTalkie-${{ matrix.arch }}.apk
           if-no-files-found: error

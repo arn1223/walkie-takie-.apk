@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
@@ -39,3 +42,15 @@ jobs:
           name: RetroWalkieTalkie-Windows
           path: dist/RetroWalkieTalkie
           if-no-files-found: error
+
+      - name: Package & Publish to Latest Release
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        run: Compress-Archive -Path dist/RetroWalkieTalkie\* -DestinationPath RetroWalkieTalkie-Windows.zip -Force
+
+      - name: Upload Windows zip to Latest Release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          files: RetroWalkieTalkie-Windows.zip
