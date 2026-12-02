@@ -25,7 +25,7 @@ jobs:
 
       - name: Build standalone executable
         run: >-
-          pyinstaller --clean --noconfirm --onefile --windowed
+          pyinstaller --clean --noconfirm --onedir --windowed
           --exclude-module PIL._avif
           --specpath build --workpath build/pyinstaller --distpath dist
           --name RetroWalkieTalkie
@@ -37,5 +37,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: RetroWalkieTalkie-Windows
-          path: dist/RetroWalkieTalkie.exe
+          path: dist/RetroWalkieTalkie
           if-no-files-found: error
