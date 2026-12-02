@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Retro Walkie-Talkie — Cross-Platform Voice &amp; Chat</title>
+  <style>
+    :root {
+      --bg: #0b141a;
+      --card: #141f26;
+      --border: #23333d;
+      --accent: #00a884;
+      --accent-dark: #005c4b;
+      --text: #e9edef;
+      --muted: #8696a0;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    header {
+      text-align: center;
+      padding: 64px 20px 44px;
+      background: radial-gradient(circle at top, #122b26 0%, var(--bg) 70%);
+      border-bottom: 1px solid var(--border);
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: var(--accent-dark);
+      color: #d9fdd3;
+      font-size: 0.82rem;
+      font-weight: 600;
+      margin-bottom: 14px;
+    }
+    .creator-highlight {
+      display: inline-block;
+      margin-bottom: 14px;
+      padding: 4px 14px;
+      border-radius: 999px;
+      background: linear-gradient(90deg, rgba(0, 168, 132, 0.22), rgba(56, 189, 248, 0.22));
+      border: 1px solid rgba(0, 168, 132, 0.55);
+      color: #ffffff;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+    .arn-studios {
+      margin-top: 10px;
+      font-size: 1.35rem;
+      font-weight: 900;
+      letter-spacing: 0.18em;
+      background: linear-gradient(90deg, #00f5a0, #00d9f5, #ff7eb3, #ffd166);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    h1 { font-size: clamp(2rem, 5vw, 3rem); margin-bottom: 12px; }
+    header p { max-width: 640px; margin: 0 auto 26px; color: var(--muted); font-size: 1.08rem; }
+    .cta-row { display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+    .btn {
+      display: inline-block;
+      padding: 12px 22px;
+      border-radius: 10px;
+      text-decoration: none;
+      font-weight: 600;
+      transition: transform 0.15s ease, opacity 0.15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); opacity: 0.92; }
+    .btn-primary { background: var(--accent); color: #07130f; }
+    .btn-secondary { background: var(--card); color: var(--text); border: 1px solid var(--border); }
+    main { max-width: 980px; margin: 0 auto; padding: 44px 20px 72px; }
+    h2 { font-size: 1.5rem; margin-bottom: 18px; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 16px;
+      margin-bottom: 44px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px;
+    }
+    .card h3 { font-size: 1.08rem; margin-bottom: 8px; color: #d9fdd3; }
+    .card p { color: var(--muted); font-size: 0.95rem; }
+    pre {
+      background: #080f14;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      overflow-x: auto;
+      color: #d9fdd3;
+      font-size: 0.92rem;
+      margin-top: 10px;
+    }
+    footer {
+      text-align: center;
+      padding: 24px 20px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="badge">Android (32-bit &amp; 64-bit) &bull; Windows Desktop</div>
+    <h1>Retro Walkie-Talkie</h1>
+    <div class="creator-highlight">Created by arnabh pattnaik</div>
+    <p>
+      Real-time Push-to-Talk voice over LAN &amp; Cloud Relay, WhatsApp-style group and 1-on-1 chat,
+      QR friend invites, and background ringing alerts.
+    </p>
+    <div class="cta-row">
+      <a class="btn btn-primary" href="https://nightly.link/arn1223/walkie-takie-.apk/workflows/build-windows/main/RetroWalkieTalkie-Windows.zip" download>Download Windows (.zip)</a>
+      <a class="btn btn-primary" href="https://nightly.link/arn1223/walkie-takie-.apk/workflows/build/main/RetroWalkieTalkie-Android.zip" download>Download Android APKs (.zip)</a>
+      <a class="btn btn-secondary" href="https://github.com/arn1223/walkie-takie-.apk">View on GitHub</a>
+    </div>
+  </header>
+
+  <main>
+    <h2>Features</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>Push-to-Talk Voice</h3>
+        <p>Low-latency audio streaming over local Wi-Fi (LAN) or anywhere via the Cloud Relay with built-in echo suppression.</p>
+      </div>
+      <div class="card">
+        <h3>WhatsApp-Style Chat</h3>
+        <p>Switch between Group room chat and 1-on-1 friend DMs—even when your friend is offline or not in your call.</p>
+      </div>
+      <div class="card">
+        <h3>QR &amp; Fixed ID Friends</h3>
+        <p>Share your 4-character Fixed ID or QR code, send mutual friend requests, and get ringing alerts for invites and DMs.</p>
+      </div>
+      <div class="card">
+        <h3>Background Ready</h3>
+        <p>Android foreground service and battery-optimization prompt keep you reachable even when the screen is off.</p>
+      </div>
+    </div>
+
+    <h2>Quick Start (Windows)</h2>
+    <div class="card">
+      <p>Download the <strong>RetroWalkieTalkie-Windows</strong> artifact from GitHub Actions, extract the zip, and run <code>RetroWalkieTalkie.exe</code> — or run directly from source:</p>
+      <pre>git clone https://github.com/arn1223/walkie-takie-.apk.git
+cd walkie-takie-.apk
+python desktop_gui.py</pre>
+    </div>
+  </main>
+
+  <footer>
+    Built by <a href="https://github.com/arn1223">arn1223</a> &bull;
+    <a href="https://github.com/arn1223/walkie-takie-.apk">GitHub Repository</a> &bull;
+    <strong style="color:#ffffff;">arnabh pattnaik</strong>
+    <div class="arn-studios">ARN STUDIOS</div>
+  </footer>
+</body>
+</html>
